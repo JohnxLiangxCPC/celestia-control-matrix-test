@@ -175,11 +175,36 @@ async fn management_round_trip() {
         .call(
             "POST",
             &revoke,
+            json!({"reason":created["key"],"confirm":true}),
+            Some(1),
+            422,
+        )
+        .await;
+    client
+        .call(
+            "POST",
+            &revoke,
             json!({"reason":"test","confirm":true}),
             Some(1),
             200,
         )
         .await;
+    let history = client.call("GET", "audit", Value::Null, None, 200).await;
+    assert!(
+        !history
+            .to_string()
+            .contains(created["key"].as_str().unwrap())
+    );
+    assert!(
+        history["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["action"] == "key.revoke"
+                && r["reason"] == "test"
+                && r["resource"] == created["id"]
+                && r["changes"]["revoked"] == true)
+    );
     for path in [
         "org/members",
         "org/projects",

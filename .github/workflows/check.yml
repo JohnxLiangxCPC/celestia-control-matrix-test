@@ -66,6 +66,7 @@ jobs:
       - run: bash deploy/single/run.sh up
       - run: python3 tests/e2e/single.py
       - run: python3 tests/e2e/acceptance.py
+      - run: python3 tests/e2e/markers.py
       - run: CHROME_BIN=/usr/bin/google-chrome node dashboard/tests/single.mjs
       - if: always()
         run: bash deploy/single/run.sh destroy

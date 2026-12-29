@@ -1554,13 +1554,22 @@ paths:
                         action: *id004
                         resource: *id001
                         created_at: *id004
-                        changes: *id010
+                        reason:
+                          type:
+                          - string
+                          - 'null'
+                        changes:
+                          type:
+                          - object
+                          - 'null'
+                          additionalProperties: true
                       required:
                       - id
                       - actor
                       - action
                       - resource
                       - created_at
+                      - reason
                       - changes
                   next_cursor:
                     type:

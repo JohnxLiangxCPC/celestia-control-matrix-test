@@ -66,16 +66,18 @@ async fn audit(
     actor: Uuid,
     action: &str,
     id: Uuid,
+    reason: &str,
 ) -> Result<(), Failure> {
     sqlx::query(
-        "INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource)
-        VALUES ($1,$2,$3,$4,$5)",
+        "INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource,reason,changes)
+        VALUES ($1,$2,$3,$4,$5,$6,jsonb_build_object('revoked',$4::text='key.revoke'))",
     )
     .bind(scope.org)
     .bind(scope.project)
     .bind(actor)
     .bind(action)
     .bind(id)
+    .bind(reason)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -91,6 +93,17 @@ impl<C: Clock> KeyService<C> {
         scope: Tenant,
         actor: Uuid,
         request: Issue,
+    ) -> Result<Issued, Failure> {
+        self.issue_audited(scope, actor, request, "internal issuance")
+            .await
+    }
+
+    pub(crate) async fn issue_audited(
+        &self,
+        scope: Tenant,
+        actor: Uuid,
+        request: Issue,
+        reason: &str,
     ) -> Result<Issued, Failure> {
         let mut tx = scope.begin(&self.pool).await?;
         admin(&mut tx, actor).await?;
@@ -191,7 +204,7 @@ impl<C: Clock> KeyService<C> {
         .bind(request.expires_ms)
         .execute(&mut *tx)
         .await?;
-        audit(&mut tx, scope, actor, action, id).await?;
+        audit(&mut tx, scope, actor, action, id, reason).await?;
         tx.commit().await?;
         Ok(Issued {
             id,
@@ -210,6 +223,18 @@ impl<C: Clock> KeyService<C> {
         id: Uuid,
         expected: Option<i64>,
     ) -> Result<(), Failure> {
+        self.revoke_audited(scope, actor, id, expected, "internal revocation")
+            .await
+    }
+
+    pub(crate) async fn revoke_audited(
+        &self,
+        scope: Tenant,
+        actor: Uuid,
+        id: Uuid,
+        expected: Option<i64>,
+        reason: &str,
+    ) -> Result<(), Failure> {
         let mut tx = scope.begin(&self.pool).await?;
         admin(&mut tx, actor).await?;
         let changed = sqlx::query(
@@ -224,7 +249,7 @@ impl<C: Clock> KeyService<C> {
         if changed.rows_affected() == 0 {
             return Err(Failure::NotFound);
         }
-        audit(&mut tx, scope, actor, "key.revoke", id).await?;
+        audit(&mut tx, scope, actor, "key.revoke", id, reason).await?;
         tx.commit().await?;
         Ok(())
     }

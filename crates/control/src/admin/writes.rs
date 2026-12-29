@@ -37,6 +37,18 @@ impl Session<'_> {
         let scope = self.scope;
         let registry = &self.state.registry;
         let reason = string(input, "reason")?;
+        // Reject common credential formats pasted into a change description.
+        if reason.chars().any(char::is_control)
+            || reason.split_whitespace().any(|word| {
+                let lower = word.to_ascii_lowercase();
+                lower.contains("ct.") && word.len() > 100
+                    || lower == "bearer"
+                    || lower.starts_with("sk-") && word.len() > 16
+                    || lower.contains("eyj") && word.matches('.').count() >= 2
+            })
+        {
+            return Err(INVALID);
+        }
         let confirmed = input["confirm"] == true;
         let post = method == Method::POST;
         let actor = self.actor;
@@ -63,7 +75,7 @@ impl Session<'_> {
                     Some((uuid(id)?, grace as u32))
                 }
                 ["keys", id, "revoke"] => {
-                    keys.revoke_at_version(scope, actor, uuid(id)?, Some(version(headers)?))
+                    keys.revoke_audited(scope, actor, uuid(id)?, Some(version(headers)?), reason)
                         .await
                         .map_err(|e| {
                             if e == Failure::NotFound {
@@ -115,7 +127,7 @@ impl Session<'_> {
                     .to_owned(),
                 rotate,
             };
-            let issued = keys.issue(scope, actor, request).await?;
+            let issued = keys.issue_audited(scope, actor, request, reason).await?;
             return Ok(
                 json!({"id":issued.id.to_string(),"key":issued.plaintext,"status":"issued"}),
             );
@@ -147,9 +159,15 @@ impl Session<'_> {
                     if !confirmed {
                         return Err(INVALID);
                     }
-                    registry.publish(actor, draft, expected, now).await
+                    registry
+                        .publish_audited(actor, draft, expected, now, reason, None)
+                        .await
                 }
-                "rollback" if confirmed => registry.rollback(actor, number, expected, now).await,
+                "rollback" if confirmed => {
+                    registry
+                        .rollback_audited(actor, number, expected, now, reason)
+                        .await
+                }
                 _ => return Err(INVALID),
             }
             .map_err(|e| match e {

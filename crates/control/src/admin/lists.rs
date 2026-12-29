@@ -66,7 +66,7 @@ impl Session<'_> {
             }
             ["audit"] => {
                 self.require(Audit)?;
-                "SELECT id,actor,action,resource,created_at,changes FROM celestia.audit_events WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+                "SELECT id,actor,action,resource,created_at,reason,changes FROM celestia.audit_events WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
             }
             ["tasks"] => {
                 self.require(OwnTasks)?;

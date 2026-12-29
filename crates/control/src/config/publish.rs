@@ -40,6 +40,19 @@ impl Registry {
         expected: u64,
         now: u64,
     ) -> Result<Envelope> {
+        self.publish_audited(actor, draft, expected, now, "internal publication", None)
+            .await
+    }
+
+    pub(crate) async fn publish_audited(
+        &self,
+        actor: Uuid,
+        draft: Draft,
+        expected: u64,
+        now: u64,
+        reason: &str,
+        source: Option<i64>,
+    ) -> Result<Envelope> {
         if draft.scope.org_id != self.tenant.org.to_string()
             || draft.scope.project_id != self.tenant.project.to_string()
         {
@@ -82,13 +95,17 @@ impl Registry {
         }
         let event = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource)
-            VALUES ($1,$2,$3,'revision.publish',$4)",
+            "INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource,reason,changes)
+            VALUES ($1,$2,$3,$5,$4,$6,jsonb_build_object('revision',$7::bigint,'source',$8::bigint))",
         )
         .bind(org)
         .bind(project)
         .bind(actor)
         .bind(event)
+        .bind(if source.is_some(){"revision.rollback"}else{"revision.publish"})
+        .bind(reason)
+        .bind(next as i64)
+        .bind(source)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -122,11 +139,30 @@ impl Registry {
         expected: u64,
         now: u64,
     ) -> Result<Envelope> {
+        self.rollback_audited(actor, source, expected, now, "internal rollback")
+            .await
+    }
+
+    pub(crate) async fn rollback_audited(
+        &self,
+        actor: Uuid,
+        source: i64,
+        expected: u64,
+        now: u64,
+        reason: &str,
+    ) -> Result<Envelope> {
         let mut tx = self.tenant.begin(&self.pool).await?;
         let old = self.load(&mut tx, source).await?;
         tx.commit().await?;
-        self.publish(actor, old.revision.payload, expected, now)
-            .await
+        self.publish_audited(
+            actor,
+            old.revision.payload,
+            expected,
+            now,
+            reason,
+            Some(source),
+        )
+        .await
     }
 
     /// Hold no pool connection while waiting for a new ETag.

@@ -240,12 +240,20 @@ export function Content(view: View) {
           {(items) => (
             <Grid
               page={page}
-              head={["Time", "Actor", "Action", "Resource", "Details"]}
+              head={[
+                "Time",
+                "Actor",
+                "Action",
+                "Resource",
+                "Reason",
+                "Details",
+              ]}
               rows={items.map((r) => [
                 date(r.created_at),
                 r.actor,
                 r.action,
                 r.resource,
+                r.reason ?? "—",
                 JSON.stringify(r.changes),
               ])}
             />
