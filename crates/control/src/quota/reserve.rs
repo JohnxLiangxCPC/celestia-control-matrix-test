@@ -1,0 +1,172 @@
+use super::{Amount, Error, Ledger, ResultDb, Tx, lock_windows};
+use sqlx::Row;
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Hold {
+    pub attempt: Uuid,
+    pub request: Uuid,
+    pub key: Option<Uuid>,
+    pub task: Option<Uuid>,
+    pub rate: String,
+    pub estimate: Amount,
+}
+
+impl Ledger {
+    async fn existing(tx: &mut Tx, h: &Hold) -> ResultDb<Option<Uuid>> {
+        let row=sqlx::query("SELECT reservation_id, request_id=$2 AND key_id IS NOT DISTINCT FROM $3
+            AND task_id IS NOT DISTINCT FROM $4 AND rate_id=$5 AND estimate=$6::text::numeric AS identical
+            FROM celestia.reservations WHERE attempt_id=$1")
+            .bind(h.attempt).bind(h.request).bind(h.key).bind(h.task).bind(&h.rate)
+            .bind(h.estimate.to_string()).fetch_optional(&mut **tx).await?;
+        if let Some(r) = row {
+            if !r.try_get::<bool, _>("identical")? {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some(r.try_get("reservation_id")?));
+        }
+        Ok(None)
+    }
+
+    pub async fn reserve(&self, h: &Hold, at_unix: i64) -> ResultDb<Uuid> {
+        if h.estimate <= Amount::ZERO {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        // Serialize only identical attempt IDs before checking for a replay.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("{}:{}", self.tenant.project, h.attempt))
+            .execute(&mut *tx)
+            .await?;
+        if let Some(id) = Self::existing(&mut tx, h).await? {
+            tx.commit().await?;
+            return Ok(id);
+        }
+        let windows:Vec<Uuid>=sqlx::query_scalar("SELECT w.window_id FROM celestia.budget_windows w
+            JOIN celestia.price_versions p ON p.currency=w.currency AND p.rate_id=$1
+            WHERE to_timestamp($2::bigint)>=p.effective_from AND to_timestamp($2::bigint)<p.effective_until
+              AND to_timestamp($2::bigint)>=w.starts_at AND to_timestamp($2::bigint)<w.ends_at
+              AND (w.rank<2 OR (w.rank=2 AND w.subject_id=$3) OR (w.rank=3 AND w.subject_id=$4))
+            ORDER BY w.rank,w.window_id FOR UPDATE OF w")
+            .bind(&h.rate).bind(at_unix).bind(h.key).bind(h.task).fetch_all(&mut *tx).await?;
+        if windows.len() < 2 {
+            return Err(Error::Missing);
+        }
+        let required: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM celestia.budget_windows
+            WHERE window_id=ANY($1) AND rank<2",
+        )
+        .bind(&windows)
+        .fetch_one(&mut *tx)
+        .await?;
+        if required != 2 {
+            return Err(Error::Missing);
+        }
+        let changed = sqlx::query(
+            "UPDATE celestia.budget_windows SET held=held+$2::text::numeric
+            WHERE window_id=ANY($1) AND spent+held+$2::text::numeric<=ceiling",
+        )
+        .bind(&windows)
+        .bind(h.estimate.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != windows.len() as u64 {
+            return Err(Error::Exhausted);
+        }
+        let id = sqlx::query_scalar(
+            "INSERT INTO celestia.reservations
+            (org_id,project_id,attempt_id,request_id,key_id,task_id,rate_id,estimate,windows,state)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8::text::numeric,$9,'held') RETURNING reservation_id",
+        )
+        .bind(self.tenant.org)
+        .bind(self.tenant.project)
+        .bind(h.attempt)
+        .bind(h.request)
+        .bind(h.key)
+        .bind(h.task)
+        .bind(&h.rate)
+        .bind(h.estimate.to_string())
+        .bind(windows)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    /// Only the winner may start an upstream call.
+    pub async fn dispatch(&self, id: Uuid) -> ResultDb<bool> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let changed = sqlx::query(
+            "UPDATE celestia.reservations SET state='dispatched'
+            WHERE reservation_id=$1 AND state='held'",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    pub async fn release(&self, id: Uuid) -> ResultDb<()> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let row = sqlx::query(
+            "SELECT state,windows FROM celestia.reservations WHERE reservation_id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Missing)?;
+        match row.try_get::<&str, _>("state")? {
+            "released" => return Ok(()),
+            "held" => (),
+            _ => return Err(Error::Conflict),
+        }
+        lock_windows(&mut tx, row.try_get::<Vec<Uuid>, _>("windows")?.as_slice()).await?;
+        sqlx::query(
+            "UPDATE celestia.budget_windows SET held=held-r.estimate FROM celestia.reservations r
+            WHERE r.reservation_id=$1 AND window_id=ANY(r.windows)",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE celestia.reservations SET state='released' WHERE reservation_id=$1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Recover abandoned holds. The compare-and-set in dispatch prevents a late send
+    /// after release. Dispatched attempts retain funds until evidence arrives.
+    pub async fn scan(&self, before_unix: i64) -> ResultDb<Vec<Uuid>> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let stale: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT reservation_id FROM celestia.reservations
+            WHERE created_at<to_timestamp($1::bigint) AND state='held' ORDER BY reservation_id",
+        )
+        .bind(before_unix)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE celestia.reservations SET state='pending'
+            WHERE created_at<to_timestamp($1::bigint) AND state='dispatched'",
+        )
+        .bind(before_unix)
+        .execute(&mut *tx)
+        .await?;
+        let pending = sqlx::query_scalar(
+            "SELECT reservation_id FROM celestia.reservations WHERE state='pending'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for id in stale {
+            match self.release(id).await {
+                Ok(()) | Err(Error::Conflict) => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(pending)
+    }
+}
