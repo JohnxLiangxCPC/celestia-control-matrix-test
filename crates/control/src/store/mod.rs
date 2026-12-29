@@ -55,3 +55,4 @@ impl ProjectNames {
     }
 }
 pub mod operations;
+pub mod tasks;

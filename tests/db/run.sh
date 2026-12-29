@@ -49,9 +49,11 @@ sql < tests/db/bootstrap-check.sql
 sql < migrations/0002_registry_revisions.sql
 sql < migrations/0003_budget_ledger.sql
 sql < migrations/0004_mcp_operations.sql
+sql < migrations/0005_agent_tasks.sql
 sql < tests/db/budgets.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"
 cargo test --locked -p gateway-control --test identity --test config --test quota -- --ignored --nocapture
 cargo test --locked -p gateway --test models -- --ignored --nocapture
 cargo test --locked -p gateway --test tools -- --ignored --nocapture
+cargo test --locked -p gateway --test tasks -- --ignored --nocapture

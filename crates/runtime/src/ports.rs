@@ -95,3 +95,41 @@ pub trait OperationJournal {
         outcome: OperationOutcome,
     ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
+
+pub use gateway_contracts::{ErrorCode, TaskState, UpstreamTaskId, V1};
+
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub task: TaskProjection,
+    pub backend: String,
+    pub remote_context: Option<String>,
+    pub native: Option<serde_json::Value>,
+}
+
+pub struct Creation<'a> {
+    pub record: &'a Record,
+    pub idempotency_key: &'a str,
+    pub digest: &'a str,
+    pub deadline: i64,
+}
+
+pub trait TaskJournal {
+    fn create(
+        &self,
+        ctx: &ExecutionContext,
+        creation: Creation<'_>,
+    ) -> impl Future<Output = Result<Option<Record>>> + Send;
+    fn load(
+        &self,
+        ctx: &ExecutionContext,
+        id: &TaskId,
+    ) -> impl Future<Output = Result<Record>> + Send;
+    fn advance(
+        &self,
+        ctx: &ExecutionContext,
+        record: &Record,
+        event: &str,
+        expected: u64,
+        valid: bool,
+    ) -> impl Future<Output = Result<bool>> + Send;
+}
