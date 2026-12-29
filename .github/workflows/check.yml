@@ -29,3 +29,4 @@ jobs:
           done
       - run: cargo build --workspace --bins --locked
       - run: bash tests/db/run.sh
+      - run: bash tests/e2e/review_pr.sh

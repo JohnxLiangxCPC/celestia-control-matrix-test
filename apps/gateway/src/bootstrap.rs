@@ -41,6 +41,7 @@ pub struct ModelService<C> {
     rates: Mutex<HashMap<String, (u64, u32)>>,
     rpm: u32,
     pub calls: AtomicUsize,
+    pub mock_reply: &'static str,
 }
 
 struct ApiError(StatusCode, &'static str);
@@ -74,6 +75,7 @@ impl<C: Clock + Send + Sync + 'static> ModelService<C> {
             rates: Mutex::default(),
             rpm,
             calls: AtomicUsize::new(0),
+            mock_reply: "hello",
         }
     }
     pub fn routes(self: Arc<Self>) -> Router {
@@ -150,6 +152,7 @@ async fn models<C: Clock + Send + Sync + 'static>(
 async fn chat<C: Clock + Send + Sync + 'static>(
     State(service): State<Arc<ModelService<C>>>,
     headers: HeaderMap,
+    delegated: Option<axum::Extension<ExecutionContext>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let payload = match validate(&body) {
@@ -159,9 +162,19 @@ async fn chat<C: Clock + Send + Sync + 'static>(
     let alias = payload["model"].as_str().ok_or(FORBIDDEN)?;
     let stream = payload["stream"].as_bool().unwrap_or(false);
     let snapshot = service.current()?;
-    let context = service
+    let mut context = service
         .permission(token(&headers)?, alias, &snapshot)
         .await?;
+    // Only the gateway can attach a verified delegation extension.
+    if let Some(axum::Extension(parent)) = delegated {
+        if parent.scope != context.scope
+            || parent.principal_id != context.principal_id
+            || parent.key_id != context.key_id
+        {
+            return Err(FORBIDDEN);
+        }
+        context = parent;
+    }
     service.limit(&context.key_id)?;
     let targets = snapshot
         .revision
@@ -200,7 +213,12 @@ async fn chat<C: Clock + Send + Sync + 'static>(
             request,
             attempt,
             key: Some(context.key_id.parse().map_err(|_| UNAVAILABLE)?),
-            task: None,
+            task: context
+                .task_id
+                .as_ref()
+                .map(|v| Uuid::parse_str(&v.0))
+                .transpose()
+                .map_err(|_| FORBIDDEN)?,
             rate: target.rate_id.clone(),
             estimate: ledger
                 .upper_bound(&target.rate_id, &target.provider, &target.model, 1000, 200)
@@ -234,7 +252,15 @@ async fn chat<C: Clock + Send + Sync + 'static>(
         };
         let interrupted = target.model == "interrupted";
         if stream {
-            return Ok(stream_response(ledger, id, attempt, usage, interrupted));
+            let text = service.mock_reply;
+            return Ok(stream_response(
+                ledger,
+                id,
+                attempt,
+                usage,
+                interrupted,
+                text,
+            ));
         }
         if interrupted {
             ledger.uncertain(id).await.map_err(|_| UNAVAILABLE)?;
@@ -245,7 +271,7 @@ async fn chat<C: Clock + Send + Sync + 'static>(
             .await
             .map_err(|_| UNAVAILABLE)?;
         return Ok(Json(json!({"id":request.to_string(),"model":alias,"object":"chat.completion",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
+            "choices":[{"index":0,"message":{"role":"assistant","content":service.mock_reply},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200}})).into_response());
     }
     Err(UNAVAILABLE)
@@ -257,13 +283,20 @@ fn stream_response(
     attempt: Uuid,
     usage: TokenUsage,
     interrupted: bool,
+    text: &'static str,
 ) -> Response {
     let (output, client) = mpsc::channel(1);
     tokio::spawn(async move {
         let (tx, rx) = mpsc::channel(1);
         tokio::spawn(async move {
             if tx
-                .send(b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_vec())
+                .send(
+                    format!(
+                        "data: {}\n\n",
+                        json!({"choices":[{"delta":{"content":text}}]})
+                    )
+                    .into_bytes(),
+                )
                 .await
                 .is_err()
             {

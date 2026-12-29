@@ -96,6 +96,13 @@ async fn direct_message_and_cancellation() {
         .send(&agent, "direct", message(), 2000000000)
         .await
         .unwrap();
+    let mut linked = ctx.clone();
+    linked.request_id = uuid::Uuid::new_v4().to_string();
+    linked.task_id = Some(result.task.task_id.clone());
+    journal
+        .trace(&linked, "agent.message", "completed")
+        .await
+        .unwrap();
     assert_eq!(result.native, Some(direct));
     assert_eq!(result.task.state, TaskState::Completed);
     let working = proxy

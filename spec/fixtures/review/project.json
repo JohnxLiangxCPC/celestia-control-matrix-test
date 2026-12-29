@@ -1,0 +1,9 @@
+{
+  "org_id":"aaaaaaaa-0000-0000-0000-000000000000",
+  "project_id":"aaaaaaaa-0000-0000-0000-000000000000",
+  "agent":"review",
+  "model":"review-fast",
+  "allow":["tool:github__read_pr","model:review-fast"],
+  "deny":["tool:github__merge_pr"],
+  "pr":{"number":7,"title":"Add a retry limit","diff":"+ const MAX_ATTEMPTS = 2"}
+}

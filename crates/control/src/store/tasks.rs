@@ -176,3 +176,33 @@ impl TaskJournal for Tasks {
         Ok(accept)
     }
 }
+
+impl Tasks {
+    pub async fn trace(&self, ctx: &ExecutionContext, action: &str, outcome: &str) -> Result<()> {
+        let tenant = scope(ctx)?;
+        let id = ctx
+            .task_id
+            .as_ref()
+            .ok_or_else(|| error(ErrorCode::InvalidContent))?;
+        let mut tx = tenant.begin(&self.0).await.map_err(db)?;
+        let row = sqlx::query(
+            "INSERT INTO celestia.task_traces
+            (org_id,project_id,task_id,trace_id,request_id,principal_id,agent_id,action,outcome)
+            SELECT org_id,project_id,task_id,$3,$4,principal_id,agent_id,$5,$6 FROM celestia.tasks
+            WHERE task_id=$1 AND principal_id=$2",
+        )
+        .bind(uuid(&id.0)?)
+        .bind(uuid(&ctx.principal_id)?)
+        .bind(&ctx.trace_id)
+        .bind(uuid(&ctx.request_id)?)
+        .bind(action)
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        if row.rows_affected() != 1 {
+            return Err(error(ErrorCode::NotFound));
+        }
+        tx.commit().await.map_err(db)
+    }
+}
