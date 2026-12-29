@@ -52,3 +52,4 @@ sql < tests/db/budgets.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"
 cargo test --locked -p gateway-control --test identity --test config --test quota -- --ignored --nocapture
+cargo test --locked -p gateway --test models -- --ignored --nocapture

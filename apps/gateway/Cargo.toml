@@ -11,6 +11,13 @@ gateway-mcp.workspace = true
 gateway-agent.workspace = true
 gateway-control.workspace = true
 
-[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["json"] }
 serde_json.workspace = true
+uuid = {version = "1", features = ["v4"]}
+tokio = { version = "1", features = ["time","sync","rt","macros"] }
+tokio-stream = "0.1"
+
+[dev-dependencies]
 wait-timeout.workspace = true
+tower = { version = "0.5", features = ["util"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio","postgres","uuid"] }

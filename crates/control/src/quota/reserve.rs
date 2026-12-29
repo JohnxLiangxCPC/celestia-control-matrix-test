@@ -170,3 +170,49 @@ impl Ledger {
         Ok(pending)
     }
 }
+
+impl Ledger {
+    /// Mark a specific delivered attempt uncertain without releasing its hold.
+    pub async fn uncertain(&self, id: Uuid) -> ResultDb<()> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let changed = sqlx::query(
+            "UPDATE celestia.reservations SET state='pending'
+            WHERE reservation_id=$1 AND state IN ('dispatched','pending')",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(Error::Conflict);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+impl Ledger {
+    pub async fn upper_bound(
+        &self,
+        rate: &str,
+        provider: &str,
+        model: &str,
+        input: u32,
+        output: u32,
+    ) -> ResultDb<Amount> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let raw: String = sqlx::query_scalar(
+            "SELECT (greatest(input_price,cached_price)*$4::bigint+output_price*$5::bigint)::text
+            FROM celestia.price_versions WHERE rate_id=$1 AND provider=$2 AND model=$3",
+        )
+        .bind(rate)
+        .bind(provider)
+        .bind(model)
+        .bind(i64::from(input))
+        .bind(i64::from(output))
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Missing)?;
+        tx.commit().await?;
+        raw.parse().map_err(|_| Error::Invalid)
+    }
+}

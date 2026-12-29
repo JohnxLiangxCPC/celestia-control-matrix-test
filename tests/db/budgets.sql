@@ -18,3 +18,6 @@ INSERT INTO budget_windows(org_id,project_id,rank,subject_id,starts_at,ends_at,c
  SELECT org_id,CASE WHEN level=1 THEN project_id END,level,org_id,start_time,start_time+interval '1 month','USD',1.00
  FROM projects CROSS JOIN generate_series(0,1) level
  CROSS JOIN generate_series('2026-01-01'::timestamptz,'2026-02-01',interval '1 month') start_time;
+INSERT INTO price_versions
+ SELECT org_id,project_id,model||'-v2','local',model,'USD','2026-02-01','2026-03-01',
+        0.000004,0.000002,0.000016 FROM projects CROSS JOIN (VALUES ('offline'),('interrupted')) AS m(model);

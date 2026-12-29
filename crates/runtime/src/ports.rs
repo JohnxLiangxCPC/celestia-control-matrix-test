@@ -1,5 +1,5 @@
 //! Transport-independent service boundaries. Scope comes from the trusted caller.
-use gateway_contracts::{
+pub use gateway_contracts::{
     ExecutionContext, GatewayError, OperationOutcome, PolicySnapshot, Reservation, Scope, TaskId,
     TaskProjection, ToolOperation, UsageEvent,
 };
@@ -75,3 +75,5 @@ pub trait TaskStore {
     fn get(&mut self, scope: &Scope, id: &TaskId) -> Result<TaskProjection>;
     fn save(&mut self, task: TaskProjection, expected_version: u64) -> Result<TaskProjection>;
 }
+
+pub use gateway_contracts::{TokenUsage, registry};

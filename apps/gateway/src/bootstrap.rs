@@ -1,0 +1,296 @@
+//! Synthetic model ingress. No provider secrets or outbound network calls.
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use gateway_control::{
+    identity::keys::{Failure, KeyService},
+    quota::{Error, Ledger, reserve::Hold},
+    store::Tenant,
+};
+use gateway_llm::{
+    inference::relay,
+    providers::openai_compatible::{MAX_REQUEST_BYTES, validate},
+    router::{self, Catalog},
+    sse::Event,
+};
+use gateway_runtime::{
+    ports::{Clock, ExecutionContext, TokenUsage, registry::Envelope},
+    snapshot::Installed,
+};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::sync::mpsc;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use uuid::Uuid;
+
+pub struct ModelService<C> {
+    keys: KeyService<C>,
+    installed: Installed,
+    catalog: Catalog,
+    rates: Mutex<HashMap<String, (u64, u32)>>,
+    rpm: u32,
+    pub calls: AtomicUsize,
+}
+
+struct ApiError(StatusCode, &'static str);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(json!({"error":{"code":self.1,"message":self.1,"type":"gateway_error"}})),
+        )
+            .into_response()
+    }
+}
+const UNAUTHORIZED: ApiError = ApiError(StatusCode::UNAUTHORIZED, "invalid_key");
+const FORBIDDEN: ApiError = ApiError(StatusCode::FORBIDDEN, "forbidden");
+const UNAVAILABLE: ApiError = ApiError(StatusCode::SERVICE_UNAVAILABLE, "no_safe_route");
+
+fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .ok_or(UNAUTHORIZED)
+}
+
+impl<C: Clock + Send + Sync + 'static> ModelService<C> {
+    pub fn new(keys: KeyService<C>, installed: Installed, catalog: Catalog, rpm: u32) -> Self {
+        Self {
+            keys,
+            installed,
+            catalog,
+            rates: Mutex::default(),
+            rpm,
+            calls: AtomicUsize::new(0),
+        }
+    }
+    pub fn routes(self: Arc<Self>) -> Router {
+        Router::new()
+            .route("/v1/models", get(models::<C>))
+            .route("/v1/chat/completions", post(chat::<C>))
+            .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+            .with_state(self)
+    }
+    fn current(&self) -> Result<Arc<Envelope>, ApiError> {
+        self.installed
+            .read(self.keys.clock.now_ms() / 1000)
+            .ok_or(UNAVAILABLE)
+    }
+    async fn permission(
+        &self,
+        key: &str,
+        alias: &str,
+        env: &Envelope,
+    ) -> Result<ExecutionContext, ApiError> {
+        let context = self
+            .keys
+            .authorize(key, "model", alias)
+            .await
+            .map_err(|e| match e {
+                Failure::Unauthorized => UNAUTHORIZED,
+                Failure::Forbidden => FORBIDDEN,
+                _ => UNAVAILABLE,
+            })?;
+        let draft = &env.revision.payload;
+        if context.scope != draft.scope {
+            return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
+        }
+        let permission = format!("model:{alias}");
+        if !draft.policies.iter().any(|p| {
+            p.principal == context.principal_id
+                && p.allow.contains(&permission)
+                && !p.deny.contains(&permission)
+        }) {
+            return Err(FORBIDDEN);
+        }
+        Ok(context)
+    }
+    fn limit(&self, key: &str) -> Result<(), ApiError> {
+        let minute = self.keys.clock.now_ms() / 60000;
+        let mut counters = self.rates.lock().map_err(|_| UNAVAILABLE)?;
+        counters.retain(|_, (m, _)| *m == minute);
+        let (_, count) = counters.entry(key.into()).or_insert((minute, 0));
+        if *count >= self.rpm {
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "rate_limited"));
+        }
+        *count += 1;
+        Ok(())
+    }
+}
+
+async fn models<C: Clock + Send + Sync + 'static>(
+    State(service): State<Arc<ModelService<C>>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let key = token(&headers)?;
+    let snapshot = service.current()?;
+    let mut visible = vec![];
+    for alias in snapshot.revision.payload.routes.keys() {
+        match service.permission(key, alias, &snapshot).await {
+            Ok(_) => visible.push(json!({"object":"model","id":alias})),
+            Err(ApiError(StatusCode::FORBIDDEN, _)) => (),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Json(json!({"object":"list","data":visible})).into_response())
+}
+
+async fn chat<C: Clock + Send + Sync + 'static>(
+    State(service): State<Arc<ModelService<C>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let payload = match validate(&body) {
+        Ok(p) => p,
+        Err(e) => return Ok(e.into_response()),
+    };
+    let alias = payload["model"].as_str().ok_or(FORBIDDEN)?;
+    let stream = payload["stream"].as_bool().unwrap_or(false);
+    let snapshot = service.current()?;
+    let context = service
+        .permission(token(&headers)?, alias, &snapshot)
+        .await?;
+    service.limit(&context.key_id)?;
+    let targets = snapshot
+        .revision
+        .payload
+        .routes
+        .get(alias)
+        .ok_or(UNAVAILABLE)?;
+    let request = Uuid::parse_str(&context.request_id).map_err(|_| UNAVAILABLE)?;
+    let routes = router::plan(
+        targets,
+        &service.catalog,
+        stream,
+        body.len(),
+        request.as_u128() as u64,
+    )
+    .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability"))?;
+    let tenant = Tenant {
+        org: context.scope.org_id.parse().map_err(|_| UNAVAILABLE)?,
+        project: context.scope.project_id.parse().map_err(|_| UNAVAILABLE)?,
+    };
+    let ledger = Ledger {
+        pool: service.keys.pool.clone(),
+        tenant,
+    };
+    for target in routes {
+        let caps = service
+            .catalog
+            .get(&(target.provider.clone(), target.model.clone()))
+            .ok_or(UNAVAILABLE)?;
+        if caps.max_output_tokens < 200 {
+            return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "output_limit"));
+        }
+        let attempt = Uuid::new_v4();
+        // The local synthetic model has a fixed upper bound of 1000 input and 200 output tokens.
+        let hold = Hold {
+            request,
+            attempt,
+            key: Some(context.key_id.parse().map_err(|_| UNAVAILABLE)?),
+            task: None,
+            rate: target.rate_id.clone(),
+            estimate: ledger
+                .upper_bound(&target.rate_id, &target.provider, &target.model, 1000, 200)
+                .await
+                .map_err(|_| UNAVAILABLE)?,
+        };
+        let id = ledger
+            .reserve(&hold, (service.keys.clock.now_ms() / 1000) as i64)
+            .await
+            .map_err(|e| match e {
+                Error::Exhausted => ApiError(StatusCode::TOO_MANY_REQUESTS, "budget_exceeded"),
+                _ => UNAVAILABLE,
+            })?;
+        if target.model == "offline" {
+            // Local transport refused the connection before a byte was sent.
+            ledger.release(id).await.map_err(|_| UNAVAILABLE)?;
+            continue;
+        }
+        if !matches!(target.model.as_str(), "mock-text" | "interrupted") {
+            ledger.release(id).await.map_err(|_| UNAVAILABLE)?;
+            return Err(UNAVAILABLE);
+        }
+        if !ledger.dispatch(id).await.map_err(|_| UNAVAILABLE)? {
+            return Err(UNAVAILABLE);
+        }
+        service.calls.fetch_add(1, Ordering::SeqCst);
+        let usage = TokenUsage {
+            input_uncached: 1000,
+            input_cached: 0,
+            output: 200,
+        };
+        let interrupted = target.model == "interrupted";
+        if stream {
+            return Ok(stream_response(ledger, id, attempt, usage, interrupted));
+        }
+        if interrupted {
+            ledger.uncertain(id).await.map_err(|_| UNAVAILABLE)?;
+            return Err(UNAVAILABLE);
+        }
+        ledger
+            .settle(id, Uuid::new_v4(), &usage)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        return Ok(Json(json!({"id":request.to_string(),"model":alias,"object":"chat.completion",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200}})).into_response());
+    }
+    Err(UNAVAILABLE)
+}
+
+fn stream_response(
+    ledger: Ledger,
+    id: Uuid,
+    attempt: Uuid,
+    usage: TokenUsage,
+    interrupted: bool,
+) -> Response {
+    let (output, client) = mpsc::channel(1);
+    tokio::spawn(async move {
+        let (tx, rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            if tx
+                .send(b"data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_vec())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            if !interrupted {
+                let _=tx.send(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200}}\n\ndata: [DONE]\n\n".to_vec()).await;
+            }
+        });
+        let result = relay(attempt.to_string(), || rx, output).await;
+        // A failed write leaves a dispatched record for the recovery scanner.
+        if result.pending_reconciliation() {
+            let _ = ledger.uncertain(id).await;
+        } else {
+            let _ = ledger.settle(id, Uuid::new_v4(), &usage).await;
+        }
+    });
+    let stream = ReceiverStream::new(client).map(|event| {
+        let data = match event {
+            Event::Chunk(value) => value.to_string(),
+            Event::Done => "[DONE]".into(),
+        };
+        Ok::<_, std::convert::Infallible>(format!("data: {data}\n\n"))
+    });
+    (
+        [("content-type", "text/event-stream")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
