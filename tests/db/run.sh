@@ -4,7 +4,7 @@ set -euo pipefail
 POSTGRES_PASSWORD=$(openssl rand -hex 24)
 export POSTGRES_PASSWORD
 container=$(docker run -d --rm -e POSTGRES_PASSWORD -p 127.0.0.1::5432 postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325)
-trap 'docker stop -t 2 "$container" >/dev/null' EXIT
+trap 'docker stop -t 10 "$container" >/dev/null' EXIT
 for ((i=0; i<60; i++)); do
     if docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null; then break; fi
     sleep 1
@@ -48,8 +48,10 @@ fi
 sql < tests/db/bootstrap-check.sql
 sql < migrations/0002_registry_revisions.sql
 sql < migrations/0003_budget_ledger.sql
+sql < migrations/0004_mcp_operations.sql
 sql < tests/db/budgets.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"
 cargo test --locked -p gateway-control --test identity --test config --test quota -- --ignored --nocapture
 cargo test --locked -p gateway --test models -- --ignored --nocapture
+cargo test --locked -p gateway --test tools -- --ignored --nocapture

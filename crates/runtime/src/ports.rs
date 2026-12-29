@@ -77,3 +77,21 @@ pub trait TaskStore {
 }
 
 pub use gateway_contracts::{TokenUsage, registry};
+
+/// Durable dispatch barrier. A claim must commit before exposing the tool call.
+pub trait OperationJournal {
+    fn claim(
+        &self,
+        context: &ExecutionContext,
+        id: &str,
+        tool: &str,
+        digest: &str,
+        effect: &str,
+    ) -> impl std::future::Future<Output = Result<Registration>> + Send;
+    fn finish(
+        &self,
+        context: &ExecutionContext,
+        id: &str,
+        outcome: OperationOutcome,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+}
