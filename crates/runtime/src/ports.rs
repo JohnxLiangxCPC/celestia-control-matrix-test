@@ -54,7 +54,7 @@ pub trait UsageSink {
     fn submit(&mut self, events: &[UsageEvent]) -> Result<Vec<(String, Ack)>>;
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Registration {
     Registered,
     Existing(OperationOutcome),
@@ -98,7 +98,7 @@ pub trait OperationJournal {
 
 pub use gateway_contracts::{ErrorCode, TaskState, UpstreamTaskId, V1};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     pub task: TaskProjection,
     pub backend: String,

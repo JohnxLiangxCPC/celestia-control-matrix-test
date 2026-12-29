@@ -8,6 +8,10 @@ publish.workspace = true
 gateway-runtime.workspace = true
 gateway-agent.workspace = true
 
-[dev-dependencies]
 serde_json.workspace = true
+axum = { version = "0.8", default-features = false, features = ["json","query","http1","tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread","macros","net","sync","time"] }
+uuid = {version="1",features=["serde","v4"]}
+
+[dev-dependencies]
 wait-timeout.workspace = true

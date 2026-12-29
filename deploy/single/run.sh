@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 umask 077
 state=target/synthetic
+if [[ ${CELESTIA_COMPARISON:-0} == 1 ]]; then state=target/comparison; fi
 mkdir -p "$state"
 if [[ ! -e "$state/.env" ]]; then
     ( set -C

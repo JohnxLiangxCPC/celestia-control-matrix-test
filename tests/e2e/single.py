@@ -22,8 +22,12 @@ class LocalOnly(HTTPRedirectHandler):
 client = build_opener(ProxyHandler({}), LocalOnly())
 
 
-def request(path, token="", body=None, expected=200, headers=None, admin=False):
+def request(
+    path, token="", body=None, expected=200, headers=None, admin=False, *, port=None
+):
     target = ADMIN if admin or path.startswith("/admin/") else DATA
+    if port is not None:
+        target = f"http://127.0.0.1:{int(port)}"
     values = {"Content-Type": "application/json", **(headers or {})}
     if token:
         values["Authorization"] = "Bearer " + token
@@ -49,7 +53,7 @@ def token():
     ).strip()
 
 
-def issue(identity):
+def issue(identity, port=None):
     return request(
         BASE + "/keys",
         identity,
@@ -61,15 +65,17 @@ def issue(identity):
             "confirm": True,
         },
         headers={"Idempotency-Key": str(uuid.uuid4())},
+        port=port,
     )
 
 
-def revoke(identity, key_id):
+def revoke(identity, key_id, port=None):
     request(
         BASE + "/keys/" + key_id + "/revoke",
         identity,
         {"reason": "synthetic cleanup", "confirm": True},
         headers={"If-Match": '"1"'},
+        port=port,
     )
 
 

@@ -56,19 +56,46 @@ fn decode(ctx: &ExecutionContext, row: PgRow) -> Result<Record> {
     })
 }
 
-impl TaskJournal for Tasks {
-    async fn create(&self, ctx: &ExecutionContext, c: Creation<'_>) -> Result<Option<Record>> {
+impl Tasks {
+    pub async fn admit(
+        &self,
+        ctx: &ExecutionContext,
+        c: Creation<'_>,
+        concurrency: Option<i64>,
+    ) -> Result<Option<Record>> {
         let tenant = scope(ctx)?;
         let actor = uuid(&ctx.principal_id)?;
         let id = uuid(&c.record.task.task_id.0)?;
         let mut tx = tenant.begin(&self.0).await.map_err(db)?;
+        if let Some(limit) = concurrency {
+            // Serialize admission across controls. A replay never needs another slot.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("{}:{}:{}", tenant.org, tenant.project, actor))
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            let full: bool = sqlx::query_scalar(
+                "SELECT count(*) FILTER (WHERE state NOT IN ('completed','failed','canceled')
+                 AND deadline>now()) >= $2 AND count(*) FILTER (WHERE request_key=$3)=0
+                 FROM celestia.tasks WHERE principal_id=$1",
+            )
+            .bind(actor)
+            .bind(limit)
+            .bind(c.idempotency_key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if full {
+                return Err(error(ErrorCode::RateLimited));
+            }
+        }
         let inserted=sqlx::query("INSERT INTO celestia.tasks
-            (org_id,project_id,task_id,principal_id,parent_task_id,agent_id,backend,request_key,input_digest,state,deadline)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'submitted',to_timestamp($10::bigint))
+            (org_id,project_id,task_id,principal_id,parent_task_id,agent_id,backend,request_key,input_digest,state,deadline,origin_key)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'submitted',to_timestamp($10::bigint),$11)
             ON CONFLICT (org_id,project_id,principal_id,request_key) DO NOTHING")
             .bind(tenant.org).bind(tenant.project).bind(id).bind(actor)
             .bind(ctx.task_id.as_ref().map(|t|uuid(&t.0)).transpose()?)
-            .bind(&c.record.task.agent_id).bind(&c.record.backend).bind(c.idempotency_key).bind(c.digest).bind(c.deadline)
+            .bind(&c.record.task.agent_id).bind(&c.record.backend).bind(c.idempotency_key).bind(c.digest).bind(c.deadline).bind(concurrency.map(|_| uuid(&ctx.key_id)).transpose()?)
             .execute(&mut *tx).await.map_err(db)?;
         if inserted.rows_affected() == 0 {
             let row = sqlx::query(
@@ -96,6 +123,12 @@ impl TaskJournal for Tasks {
         .map_err(db)?;
         tx.commit().await.map_err(db)?;
         Ok(None)
+    }
+}
+
+impl TaskJournal for Tasks {
+    async fn create(&self, ctx: &ExecutionContext, c: Creation<'_>) -> Result<Option<Record>> {
+        self.admit(ctx, c, None).await
     }
     async fn load(&self, ctx: &ExecutionContext, id: &TaskId) -> Result<Record> {
         let mut tx = scope(ctx)?.begin(&self.0).await.map_err(db)?;

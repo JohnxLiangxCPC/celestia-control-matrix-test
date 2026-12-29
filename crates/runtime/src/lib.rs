@@ -63,5 +63,8 @@ async fn serve(app: &str, address: SocketAddr) -> Result<(), &'static str> {
     server.await.map_err(|_| "server failed")
 }
 
+pub mod cluster;
+mod journal_rpc;
+pub mod mesh;
 pub mod ports;
 pub mod snapshot;

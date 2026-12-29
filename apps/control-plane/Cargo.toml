@@ -8,6 +8,12 @@ publish.workspace = true
 gateway-runtime.workspace = true
 gateway-control.workspace = true
 
-[dev-dependencies]
 serde_json.workspace = true
+axum = { version = "0.8", default-features = false, features = ["json","query","http1","tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread","macros","net","sync","time"] }
+uuid = {version="1",features=["serde","v4"]}
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio","postgres","uuid"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+
+[dev-dependencies]
 wait-timeout.workspace = true

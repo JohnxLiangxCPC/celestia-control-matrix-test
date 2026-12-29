@@ -70,3 +70,29 @@ jobs:
       - run: CHROME_BIN=/usr/bin/google-chrome node dashboard/tests/single.mjs
       - if: always()
         run: bash deploy/single/run.sh destroy
+  replicated:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CELESTIA_PRIVATE_PROBES: "1"
+      CELESTIA_COMPARISON: "1"
+      CELESTIA_DRILLS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global npm@11.19.1
+      - run: bash tests/e2e/node_identity.sh
+      - run: bash deploy/cluster/run.sh up
+      - run: python3 tests/e2e/cluster.py
+      - run: python3 tests/e2e/private.py
+      - run: python3 tests/e2e/admission.py
+      - run: bash deploy/single/run.sh up
+      - run: python3 tests/e2e/replication.py
+      - if: always()
+        run: bash deploy/single/run.sh destroy
+      - if: always()
+        run: bash deploy/cluster/run.sh destroy

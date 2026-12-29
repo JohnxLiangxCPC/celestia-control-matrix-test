@@ -53,6 +53,8 @@ sql < migrations/0005_agent_tasks.sql
 sql < migrations/0005a_task_traces.sql
 sql < migrations/0006_approvals.sql
 sql < migrations/0006a_management.sql
+sql < migrations/0007_replication.sql
+sql < migrations/0008_delegations.sql
 sql < tests/db/budgets.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"
