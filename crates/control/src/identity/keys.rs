@@ -1,0 +1,289 @@
+//! Key administration takes a trusted, authenticated actor. Never accept actor IDs from headers.
+use crate::store::Tenant;
+use gateway_contracts::{ExecutionContext, Scope, V1};
+use gateway_runtime::ports::Clock;
+use sha2::{Digest, Sha256};
+use sqlx::{PgPool, Postgres, Row, Transaction};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    Unauthorized,
+    Forbidden,
+    Conflict,
+    Invalid,
+    NotFound,
+    Unavailable,
+}
+
+impl From<sqlx::Error> for Failure {
+    fn from(_: sqlx::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+pub struct KeyService<C> {
+    pub pool: PgPool,
+    pub clock: C,
+}
+
+pub struct Issue {
+    pub principal: Uuid,
+    pub permissions: Vec<String>,
+    pub expires_ms: i64,
+    pub idempotency_key: String,
+    pub rotate: Option<(Uuid, u32)>, // previous key and grace in milliseconds
+}
+
+// Deliberately no Debug or Serialize: only the first response can disclose the secret.
+pub struct Issued {
+    pub id: Uuid,
+    pub plaintext: Option<String>,
+}
+
+type Tx = Transaction<'static, Postgres>;
+
+async fn admin(tx: &mut Tx, actor: Uuid) -> Result<(), Failure> {
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+        SELECT FROM celestia.memberships WHERE user_id=$1 AND is_owner
+        UNION ALL SELECT FROM celestia.role_bindings WHERE user_id=$1 AND role='admin')",
+    )
+    .bind(actor)
+    .fetch_one(&mut **tx)
+    .await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(Failure::Forbidden)
+    }
+}
+
+async fn audit(
+    tx: &mut Tx,
+    scope: Tenant,
+    actor: Uuid,
+    action: &str,
+    id: Uuid,
+) -> Result<(), Failure> {
+    sqlx::query(
+        "INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource)
+        VALUES ($1,$2,$3,$4,$5)",
+    )
+    .bind(scope.org)
+    .bind(scope.project)
+    .bind(actor)
+    .bind(action)
+    .bind(id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+impl<C: Clock> KeyService<C> {
+    fn now(&self) -> Result<i64, Failure> {
+        self.clock.now_ms().try_into().map_err(|_| Failure::Invalid)
+    }
+
+    pub async fn issue(
+        &self,
+        scope: Tenant,
+        actor: Uuid,
+        request: Issue,
+    ) -> Result<Issued, Failure> {
+        let mut tx = scope.begin(&self.pool).await?;
+        admin(&mut tx, actor).await?;
+        let now = self.now()?;
+        let action = if request.rotate.is_some() {
+            "key.rotate"
+        } else {
+            "key.issue"
+        };
+        if request.idempotency_key.is_empty() || request.permissions.is_empty() {
+            return Err(Failure::Invalid);
+        }
+        let mut hash = Sha256::new();
+        hash.update(request.principal.as_bytes());
+        hash.update(request.expires_ms.to_be_bytes());
+        if let Some((old, grace)) = request.rotate {
+            hash.update(old.as_bytes());
+            hash.update(grace.to_be_bytes());
+        }
+        for permission in &request.permissions {
+            hash.update((permission.len() as u64).to_be_bytes());
+            hash.update(permission.as_bytes());
+        }
+        let digest = hash.finalize().to_vec();
+        let id = Uuid::new_v4();
+        let inserted = sqlx::query(
+            "INSERT INTO celestia.idempotency_records
+            (org_id,project_id,principal,action,idempotency_key,payload_digest,result_id)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+        )
+        .bind(scope.org)
+        .bind(scope.project)
+        .bind(actor)
+        .bind(action)
+        .bind(&request.idempotency_key)
+        .bind(&digest)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            let prior: Uuid = sqlx::query_scalar(
+                "SELECT result_id FROM celestia.idempotency_records
+                WHERE principal=$1 AND action=$2 AND idempotency_key=$3 AND payload_digest=$4",
+            )
+            .bind(actor)
+            .bind(action)
+            .bind(&request.idempotency_key)
+            .bind(digest)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Failure::Conflict)?;
+            tx.commit().await?;
+            return Ok(Issued {
+                id: prior,
+                plaintext: None,
+            });
+        }
+        if request.expires_ms <= now {
+            return Err(Failure::Invalid);
+        }
+        if let Some((old, grace)) = request.rotate {
+            let until = now.checked_add(i64::from(grace)).ok_or(Failure::Invalid)?;
+            let changed = sqlx::query(
+                "UPDATE celestia.api_keys SET
+                expires_at=least(expires_at,to_timestamp($1::bigint/1000.0)),version=version+1
+                WHERE key_id=$2 AND principal=$3 AND revoked_at IS NULL AND version=1
+                  AND expires_at>to_timestamp($4::bigint/1000.0) AND permissions=$5",
+            )
+            .bind(until)
+            .bind(old)
+            .bind(request.principal)
+            .bind(now)
+            .bind(&request.permissions)
+            .execute(&mut *tx)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(Failure::Conflict);
+            }
+        }
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).map_err(|_| Failure::Unavailable)?;
+        let prefix = format!("ct.{}.{}.{}", scope.org, scope.project, id);
+        let suffix: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        let token = format!("{prefix}.{suffix}");
+        let verifier = Sha256::digest(token.as_bytes()).to_vec();
+        sqlx::query(
+            "INSERT INTO celestia.api_keys
+            (org_id,project_id,key_id,principal,prefix,verifier,permissions,expires_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,to_timestamp($8::bigint/1000.0))",
+        )
+        .bind(scope.org)
+        .bind(scope.project)
+        .bind(id)
+        .bind(request.principal)
+        .bind(prefix)
+        .bind(verifier)
+        .bind(&request.permissions)
+        .bind(request.expires_ms)
+        .execute(&mut *tx)
+        .await?;
+        audit(&mut tx, scope, actor, action, id).await?;
+        tx.commit().await?;
+        Ok(Issued {
+            id,
+            plaintext: Some(token),
+        })
+    }
+
+    pub async fn revoke(&self, scope: Tenant, actor: Uuid, id: Uuid) -> Result<(), Failure> {
+        let mut tx = scope.begin(&self.pool).await?;
+        admin(&mut tx, actor).await?;
+        let changed = sqlx::query(
+            "UPDATE celestia.api_keys SET revoked_at=to_timestamp($1::bigint/1000.0),
+            version=version+1 WHERE key_id=$2 AND revoked_at IS NULL",
+        )
+        .bind(self.now()?)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            return Err(Failure::NotFound);
+        }
+        audit(&mut tx, scope, actor, "key.revoke", id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn authorize(
+        &self,
+        key: &str,
+        action: &str,
+        resource: &str,
+    ) -> Result<ExecutionContext, Failure> {
+        // The public prefix is a lookup hint only. Trust no identity before digest verification.
+        const TOKEN_LEN: usize = "ct.".len() + 3 * (36 + 1) + 64;
+        if key.len() != TOKEN_LEN {
+            return Err(Failure::Unauthorized);
+        }
+        let mut fields = key.split('.');
+        if fields.next() != Some("ct") {
+            return Err(Failure::Unauthorized);
+        }
+        let mut parse = || {
+            fields
+                .next()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .ok_or(Failure::Unauthorized)
+        };
+        let tenant = Tenant {
+            org: parse()?,
+            project: parse()?,
+        };
+        let id = parse()?;
+        let mut tx = tenant.begin(&self.pool).await?;
+        let row = sqlx::query(
+            "SELECT verifier, principal, permissions FROM celestia.api_keys
+            WHERE key_id=$1 AND revoked_at IS NULL AND expires_at>to_timestamp($2::bigint/1000.0)",
+        )
+        .bind(id)
+        .bind(self.now()?)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Failure::Unauthorized)?;
+        let digest: Vec<u8> = row.try_get("verifier")?;
+        if !bool::from(digest.ct_eq(&Sha256::digest(key.as_bytes()))) {
+            return Err(Failure::Unauthorized);
+        }
+        let permissions: Vec<String> = row.try_get("permissions")?;
+        if action.is_empty()
+            || action.contains(':')
+            || resource.is_empty()
+            || !permissions.contains(&format!("{action}:{resource}"))
+        {
+            return Err(Failure::Forbidden);
+        }
+        let principal = row.try_get::<Uuid, _>("principal")?.to_string();
+        tx.commit().await?;
+        Ok(ExecutionContext {
+            schema_version: V1,
+            scope: Scope {
+                org_id: tenant.org.to_string(),
+                project_id: tenant.project.to_string(),
+            },
+            key_id: id.to_string(),
+            principal_id: principal.clone(),
+            subject_id: principal,
+            request_id: Uuid::new_v4().to_string(),
+            trace_id: Uuid::new_v4().simple().to_string(),
+            task_id: None,
+            parent_task_id: None,
+            agent_id: None,
+            delegation_depth: 0,
+            policy_revision: 0,
+        })
+    }
+}

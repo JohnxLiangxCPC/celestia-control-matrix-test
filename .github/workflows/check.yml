@@ -28,3 +28,4 @@ jobs:
             cargo test --locked -p "$app" --test smoke -- --list | grep -Fx 'startup_and_shutdown: test'
           done
       - run: cargo build --workspace --bins --locked
+      - run: bash tests/db/run.sh
