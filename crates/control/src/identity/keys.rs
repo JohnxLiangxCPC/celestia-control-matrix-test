@@ -200,14 +200,25 @@ impl<C: Clock> KeyService<C> {
     }
 
     pub async fn revoke(&self, scope: Tenant, actor: Uuid, id: Uuid) -> Result<(), Failure> {
+        self.revoke_at_version(scope, actor, id, None).await
+    }
+
+    pub async fn revoke_at_version(
+        &self,
+        scope: Tenant,
+        actor: Uuid,
+        id: Uuid,
+        expected: Option<i64>,
+    ) -> Result<(), Failure> {
         let mut tx = scope.begin(&self.pool).await?;
         admin(&mut tx, actor).await?;
         let changed = sqlx::query(
             "UPDATE celestia.api_keys SET revoked_at=to_timestamp($1::bigint/1000.0),
-            version=version+1 WHERE key_id=$2 AND revoked_at IS NULL",
+            version=version+1 WHERE key_id=$2 AND revoked_at IS NULL AND ($3::bigint IS NULL OR version=$3)",
         )
         .bind(self.now()?)
         .bind(id)
+        .bind(expected)
         .execute(&mut *tx)
         .await?;
         if changed.rows_affected() == 0 {

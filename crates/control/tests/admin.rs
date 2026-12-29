@@ -1,0 +1,299 @@
+use gateway_control::{
+    approvals::Approval,
+    identity::roles::{self, Role},
+    store::Tenant,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const A: &str = "aaaaaaaa-0000-0000-0000-000000000000";
+async fn setup() -> (PgPool, Tenant) {
+    let pool = PgPool::connect(&std::env::var("CELESTIA_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    let org = Uuid::parse_str(A).unwrap();
+    (pool, Tenant { org, project: org })
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn approved_action_can_commit_only_once() {
+    let (pool, scope) = setup().await;
+    let (actor, role) = roles::lookup(&pool, scope, "developer")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(role, Role::Owner);
+    let mut tx = scope.begin(&pool).await.unwrap();
+    let approval = Approval {
+        principal: actor,
+        action: "revision.publish",
+        arguments: &json!({"rev":1}),
+    };
+    let id = approval
+        .grant(&mut tx, scope, actor, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(approval.consume(&mut tx, id).await.unwrap());
+    assert!(!approval.consume(&mut tx, id).await.unwrap());
+    tx.commit().await.unwrap();
+}
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::Request,
+};
+use gateway_control::{
+    admin::{self, Management},
+    config::publish::Registry,
+    identity::roles::IdentityProvider,
+};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, encode};
+use serde_json::Value;
+use std::sync::Arc;
+use tower::ServiceExt;
+
+struct Client {
+    router: Router,
+    secret: [u8; 32],
+    principal: &'static str,
+}
+impl Client {
+    async fn new() -> Self {
+        let (pool, tenant) = setup().await;
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).unwrap();
+        let idp = IdentityProvider::new(
+            "https://id.invalid",
+            "celestia",
+            DecodingKey::from_secret(&secret).unwrap(),
+            Algorithm::HS256,
+        );
+        let registry = Registry {
+            tenant,
+            pool,
+            inventory: Default::default(),
+        };
+        let router = admin::routes(Arc::new(Management { idp, registry }));
+        Self {
+            router,
+            secret,
+            principal: "developer",
+        }
+    }
+    async fn call(
+        &self,
+        verb: &str,
+        path: &str,
+        input: Value,
+        version: Option<i64>,
+        status: u16,
+    ) -> Value {
+        let now = jsonwebtoken::get_current_timestamp();
+        let claims = json!({"iss":"https://id.invalid","aud":"celestia","sub":self.principal,"iat":now,"exp":now+120,"role":"owner"});
+        let token = encode(
+            &Header::default(),
+            &claims,
+            &EncodingKey::from_secret(&self.secret).unwrap(),
+        )
+        .unwrap();
+        let suffix = if let Some(tail) = path.strip_prefix("org/") {
+            tail.into()
+        } else {
+            format!("projects/{A}/{path}")
+        };
+        let mut builder = Request::builder()
+            .method(verb)
+            .uri(format!("/admin/v1/orgs/{A}/{suffix}"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("idempotency-key", "admin-test");
+        if let Some(version) = version {
+            builder = builder.header("if-match", format!("\"{version}\""));
+        }
+        let response = self
+            .router
+            .clone()
+            .oneshot(builder.body(Body::from(input.to_string())).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{verb} {path}");
+        let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn management_round_trip() {
+    let client = Client::new().await;
+    let saved = client
+        .call(
+            "POST",
+            "models",
+            json!({"name":"weather","settings":{"model":"weather"},"reason":"testing"}),
+            None,
+            200,
+        )
+        .await;
+    let path = format!("models/{}", saved["id"].as_str().unwrap());
+    let edit =
+        json!({"settings":{"model":"weather"},"enabled":false,"reason":"testing","confirm":true});
+    client.call("PATCH", &path, edit.clone(), None, 412).await;
+    client
+        .call("PATCH", &path, edit.clone(), Some(1), 200)
+        .await;
+    client.call("PATCH", &path, edit, Some(1), 412).await;
+    let list = client
+        .call("GET", "models?limit=1", Value::Null, None, 200)
+        .await;
+    assert_eq!(list["data"][0]["enabled"], false);
+    let new = json!({"principal":A,"permissions":["model:review"],"expires_ms":(jsonwebtoken::get_current_timestamp()+60)*1000,"confirm":true,"reason":"testing"});
+    let created = client.call("POST", "keys", new.clone(), None, 200).await;
+    assert!(created["key"].is_string());
+    let replay = client.call("POST", "keys", new, None, 200).await;
+    assert!(replay["key"].is_null());
+    let keylist = client.call("GET", "keys", Value::Null, None, 200).await;
+    assert!(!keylist.to_string().contains("verifier"));
+    assert!(
+        !keylist
+            .to_string()
+            .contains(created["key"].as_str().unwrap())
+    );
+    let revoke = format!("keys/{}/revoke", created["id"].as_str().unwrap());
+    client
+        .call(
+            "POST",
+            &revoke,
+            json!({"reason":"test","confirm":true}),
+            Some(1),
+            200,
+        )
+        .await;
+    for path in [
+        "org/members",
+        "org/projects",
+        "audit",
+        "usage",
+        "tasks",
+        "traces/test",
+        "revisions",
+    ] {
+        client.call("GET", path, Value::Null, None, 200).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn privilege_escalation_denied() {
+    let mut client = Client::new().await;
+    for role in ["auditor", "developer", "admin"] {
+        client.principal = "developer"; // owner subject in the seed
+        let subject = match role {
+            "admin" => "admin-test",
+            "developer" => "developer-test",
+            _ => "auditor-test",
+        };
+        client
+            .call(
+                "POST",
+                "org/members",
+                json!({"reason":"test","confirm":true,"subject":subject,"role":role}),
+                None,
+                200,
+            )
+            .await;
+        client.principal = subject;
+        client
+            .call(
+                "POST",
+                "org/members",
+                json!({"reason":"test","role":"admin","subject":"extra","confirm":true}),
+                None,
+                403,
+            )
+            .await;
+        client
+            .call(
+                "POST",
+                "revisions/1/rollback",
+                json!({"reason":"test","confirm":true}),
+                Some(1),
+                403,
+            )
+            .await;
+        client
+            .call(
+                "POST",
+                "budgets",
+                json!({"name":"limit","settings":{"limit":"1000"},"reason":"test","confirm":true}),
+                None,
+                403,
+            )
+            .await;
+        client
+            .call(
+                "GET",
+                "keys",
+                Value::Null,
+                None,
+                if role == "admin" { 200 } else { 403 },
+            )
+            .await;
+    }
+    client.principal = "unassigned";
+    client.call("GET", "keys", Value::Null, None, 403).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn expired_tampered_and_concurrent_approvals() {
+    let (pool, scope) = setup().await;
+    let actor = scope.org;
+    let approval = Approval {
+        principal: actor,
+        action: "sensitive",
+        arguments: &json!({"id":"x"}),
+    };
+    let mut tx = scope.begin(&pool).await.unwrap();
+    let expired:Uuid=sqlx::query_scalar("INSERT INTO celestia.approvals
+        (org_id,project_id,principal,approver,action,input_digest,expires_at)
+        VALUES ($1,$2,$1,$1,'sensitive',sha256(convert_to($3,'UTF8')),now()-interval '1 second') RETURNING id")
+        .bind(scope.org).bind(scope.project).bind(approval.arguments.to_string()).fetch_one(&mut *tx).await.unwrap();
+    assert!(!approval.consume(&mut tx, expired).await.unwrap());
+    let receipt = approval
+        .grant(&mut tx, scope, actor, 60)
+        .await
+        .unwrap()
+        .unwrap();
+    let tampered = Approval {
+        arguments: &json!({"id":"y"}),
+        ..approval
+    };
+    assert!(!tampered.consume(&mut tx, receipt).await.unwrap());
+    tx.commit().await.unwrap();
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let pool = pool.clone();
+        jobs.spawn(async move {
+            let mut tx = scope.begin(&pool).await.unwrap();
+            let approval = Approval {
+                principal: actor,
+                action: "sensitive",
+                arguments: &json!({"id":"x"}),
+            };
+            let ok = approval.consume(&mut tx, receipt).await.unwrap();
+            tx.commit().await.unwrap();
+            ok
+        });
+    }
+    let mut successes = 0;
+    while let Some(result) = jobs.join_next().await {
+        if result.unwrap() {
+            successes += 1;
+        }
+    }
+    assert_eq!(successes, 1);
+}

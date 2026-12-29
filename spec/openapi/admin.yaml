@@ -1,20 +1,29 @@
 openapi: 3.1.0
 info:
-  title: Celestia admin
+  title: Celestia management
   version: 1.0.0
+security:
+- bearer: []
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
 paths:
   /admin/v1/orgs/{org}/projects:
     parameters:
-    - in: path
-      name: org
+    - name: org
+      in: path
       required: true
       schema: &id001
         type: string
-        minLength: 1
+        format: uuid
     get:
+      operationId: getProjects
       responses:
         '200':
-          description: Success
+          description: OK
           content:
             application/json:
               schema:
@@ -26,14 +35,23 @@ paths:
                       type: object
                       properties:
                         id: *id001
-                        name: *id001
+                        name: &id004
+                          type: string
+                        version: &id002
+                          type: integer
                       required:
                       - id
                       - name
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
                 required:
                 - data
-        default:
-          description: Failure
+                - next_cursor
+        default: &id003
+          description: Request rejected
           content:
             application/json:
               schema:
@@ -43,31 +61,35 @@ paths:
                     $ref: ../schemas/GatewayError.json
                 required:
                 - error
+      parameters: &id005
+      - name: cursor
+        in: query
+        schema: *id002
+      - name: limit
+        in: query
+        schema: *id002
+      - name: since
+        in: query
+        schema: *id002
+      - name: until
+        in: query
+        schema: *id002
     post:
+      operationId: postProjects
       responses:
-        '200':
-          description: Success
+        '200': &id006
+          description: Updated
           content:
             application/json:
               schema:
                 type: object
                 properties:
                   id: *id001
-                  name: *id001
+                  version: *id002
                 required:
                 - id
-                - name
-        default:
-          description: Failure
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  error:
-                    $ref: ../schemas/GatewayError.json
-                required:
-                - error
+                - version
+        default: *id003
       requestBody:
         required: true
         content:
@@ -75,6 +97,1393 @@ paths:
             schema:
               type: object
               properties:
-                name: *id001
+                reason: *id004
+                name: *id004
               required:
+              - reason
               - name
+  /admin/v1/orgs/{org}/members:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getMembers
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: &id010
+                      type: object
+                      additionalProperties: true
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postMembers
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                subject: *id004
+                role: *id004
+                confirm: &id007
+                  type: boolean
+              required:
+              - reason
+              - subject
+              - role
+              - confirm
+  /admin/v1/orgs/{org}/members/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchMembersId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                role: *id004
+                confirm: *id007
+              required:
+              - reason
+              - role
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/keys:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectKeys
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        principal: *id001
+                        prefix: *id004
+                        expires_at: *id004
+                        revoked_at:
+                          type:
+                          - string
+                          - 'null'
+                        version: *id002
+                      required:
+                      - id
+                      - principal
+                      - prefix
+                      - expires_at
+                      - revoked_at
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectKeys
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: &id008
+                type: object
+                properties:
+                  id: *id001
+                  key:
+                    type:
+                    - string
+                    - 'null'
+                  status: *id004
+                required:
+                - id
+                - key
+                - status
+        default: *id003
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                principal: *id001
+                expires_ms: *id002
+                permissions: &id009
+                  type: array
+                  items: *id004
+                confirm: *id007
+              required:
+              - reason
+              - principal
+              - expires_ms
+              - permissions
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/keys/{id}/rotate:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    post:
+      operationId: postProjectsProjectKeysIdRotate
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: *id008
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                principal: *id001
+                expires_ms: *id002
+                permissions: *id009
+                confirm: *id007
+                grace_ms: *id002
+              required:
+              - reason
+              - principal
+              - expires_ms
+              - permissions
+              - confirm
+              - grace_ms
+  /admin/v1/orgs/{org}/projects/{project}/keys/{id}/revoke:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    post:
+      operationId: postProjectsProjectKeysIdRevoke
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revoked: *id007
+                required:
+                - revoked
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                confirm: *id007
+              required:
+              - reason
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/providers:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectProviders
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectProviders
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/providers/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectProvidersId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/models:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectModels
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectModels
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/models/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectModelsId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/routes:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectRoutes
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectRoutes
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/routes/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectRoutesId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/mcp-servers:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectMcpServers
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectMcpServers
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/mcp-servers/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectMcpServersId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/agents:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectAgents
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectAgents
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/agents/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectAgentsId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/policies:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectPolicies
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectPolicies
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/policies/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectPoliciesId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/budgets:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectBudgets
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id004
+                        settings: *id010
+                        enabled: *id007
+                        version: *id002
+                      required:
+                      - id
+                      - name
+                      - settings
+                      - enabled
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+    post:
+      operationId: postProjectsProjectBudgets
+      responses:
+        '200': *id006
+        default: *id003
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                name: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - name
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/budgets/{id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: id
+      in: path
+      required: true
+      schema: *id001
+    patch:
+      operationId: patchProjectsProjectBudgetsId
+      responses:
+        '200': *id006
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                settings: *id010
+                enabled: *id007
+                confirm: *id007
+              required:
+              - reason
+              - settings
+              - enabled
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/revisions:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectRevisions
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id002
+                        digest: *id004
+                        created_at: *id004
+                      required:
+                      - id
+                      - digest
+                      - created_at
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/revisions/{revision}/validate:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: revision
+      in: path
+      required: true
+      schema: *id002
+    post:
+      operationId: postProjectsProjectRevisionsRevisionValidate
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: *id007
+                  digest: *id004
+                required:
+                - valid
+                - digest
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                draft: *id010
+                confirm: *id007
+              required:
+              - reason
+              - draft
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/revisions/{revision}/publish:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: revision
+      in: path
+      required: true
+      schema: *id002
+    post:
+      operationId: postProjectsProjectRevisionsRevisionPublish
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revision: *id002
+                  digest: *id004
+                required:
+                - revision
+                - digest
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                draft: *id010
+                confirm: *id007
+              required:
+              - reason
+              - draft
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/revisions/{revision}/rollback:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: revision
+      in: path
+      required: true
+      schema: *id002
+    post:
+      operationId: postProjectsProjectRevisionsRevisionRollback
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revision: *id002
+                  digest: *id004
+                required:
+                - revision
+                - digest
+        default: *id003
+      parameters:
+      - name: If-Match
+        in: header
+        required: true
+        schema: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id004
+                confirm: *id007
+              required:
+              - reason
+              - confirm
+  /admin/v1/orgs/{org}/projects/{project}/revisions/{revision}/status:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: revision
+      in: path
+      required: true
+      schema: *id002
+    get:
+      operationId: getProjectsProjectRevisionsRevisionStatus
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  applied: *id007
+                  nodes:
+                    type: array
+                    items: *id010
+                required:
+                - applied
+                - nodes
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/usage:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectUsage
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: *id010
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/audit:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectAudit
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: *id010
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/tasks:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectTasks
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: *id010
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/traces/{trace_id}:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    - name: trace_id
+      in: path
+      required: true
+      schema: *id004
+    get:
+      operationId: getProjectsProjectTracesTraceId
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: *id010
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005

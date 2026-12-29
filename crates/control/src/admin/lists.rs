@@ -1,0 +1,101 @@
+use super::*;
+use Permission::*;
+
+impl Session<'_> {
+    pub(super) async fn list(&self, path: &[&str], page: Page) -> Result<Value> {
+        let now = jsonwebtoken::get_current_timestamp() as i64;
+        let until = page.until.unwrap_or(now + 1);
+        let since = page.since.unwrap_or(until.saturating_sub(30 * 86400));
+        let limit = page.limit.unwrap_or(50);
+        if !(1..=100).contains(&limit) || since >= until || until.saturating_sub(since) > 90 * 86400
+        {
+            return Err(INVALID);
+        }
+        let cursor = page.cursor.unwrap_or(0);
+        let mut tx = self.scope.begin(&self.state.registry.pool).await?;
+        let kind = path.first().ok_or(MISSING)?;
+        let mut by_id = None;
+        let query = match path {
+            ["members"] => {
+                self.require(Members)?;
+                "SELECT u.user_id AS id,u.subject,m.is_owner,r.role,r.version FROM celestia.users u JOIN celestia.memberships m USING(org_id,user_id) LEFT JOIN celestia.role_bindings r USING(org_id,user_id)"
+            }
+            ["projects"] => "SELECT project_id AS id,name,version FROM celestia.projects",
+            ["keys"] => {
+                self.require(Keys)?;
+                "SELECT key_id AS id,principal,prefix,expires_at,revoked_at,version FROM celestia.api_keys"
+            }
+            ["usage"] => {
+                self.require(Audit)?;
+                "SELECT r.reservation_id AS id,r.state,r.estimate::text,r.rate_id,r.created_at,coalesce(sum(l.amount),0)::text AS posted,p.currency FROM celestia.reservations r LEFT JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id) JOIN celestia.price_versions p USING(org_id,project_id,rate_id) WHERE r.created_at>=to_timestamp($1) AND r.created_at<to_timestamp($2) GROUP BY r.org_id,r.project_id,r.reservation_id,p.currency"
+            }
+            ["audit"] => {
+                self.require(Audit)?;
+                "SELECT id,action,resource,created_at,changes FROM celestia.audit_events WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+            }
+            ["tasks"] => {
+                self.require(OwnTasks)?;
+                "SELECT t.task_id AS id,t.agent_id,t.state,t.version FROM celestia.tasks t WHERE principal_id=$3::uuid AND created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+            }
+            ["traces", trace] => {
+                self.require(Audit)?;
+                by_id = Some(*trace);
+                "SELECT request_id AS id,task_id,action,outcome,created_at FROM celestia.task_traces WHERE trace_id=$4 AND created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+            }
+            ["revisions"] => {
+                self.require(Audit)?;
+                "SELECT revision AS id,digest,created_at FROM celestia.revisions WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+            }
+            ["revisions", id, "status"] => {
+                self.require(Audit)?;
+                let version = id.parse::<i64>().map_err(|_| INVALID)?;
+                let rows:Vec<String>=sqlx::query_scalar("SELECT json_build_object('node',node_id,'accepted',accepted,'reason',reason)::text FROM celestia.node_acks WHERE revision=$1 ORDER BY node_id")
+                    .bind(version).fetch_all(&mut *tx).await?;
+                tx.commit().await?;
+                let applied = self
+                    .state
+                    .registry
+                    .applied(version)
+                    .await
+                    .map_err(|_| MISSING)?;
+                let nodes: Vec<Value> = rows
+                    .iter()
+                    .map(|s| serde_json::from_str(s).unwrap())
+                    .collect();
+                return Ok(json!({"applied":applied,"nodes":nodes}));
+            }
+            [k] if KINDS.contains(k) => {
+                self.require(Drafts)?;
+                by_id = Some(kind);
+                "SELECT id,name,settings,enabled,version FROM celestia.resource_drafts WHERE kind=$4"
+            }
+            _ => return Err(MISSING),
+        };
+        // Only literal projections above enter SQL. Filter values remain bound parameters.
+        let sql = format!(
+            "WITH filters AS (SELECT $1::float8,$2::float8,$3::uuid,$4::text)
+            SELECT row_to_json(item)::text FROM ({query}) item ORDER BY id LIMIT $5 OFFSET $6"
+        );
+        let mut rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
+            .bind(since as f64)
+            .bind(until as f64)
+            .bind(self.actor)
+            .bind(by_id)
+            .bind(i64::from(limit) + 1)
+            .bind(i64::from(cursor))
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let next = if rows.len() > limit as usize {
+            rows.pop();
+            cursor.checked_add(limit.into())
+        } else {
+            None
+        };
+        let data: Vec<Value> = rows
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        Ok(json!({"data":data,"next_cursor":next}))
+    }
+}
