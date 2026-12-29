@@ -13,11 +13,13 @@ gateway-control.workspace = true
 
 axum = { version = "0.8", default-features = false, features = ["json"] }
 serde_json.workspace = true
-uuid = {version = "1", features = ["v4"]}
-tokio = { version = "1", features = ["time","sync","rt","macros"] }
+uuid = {version = "1", features = ["v4","serde"]}
+tokio = { version = "1", features = ["time","sync","rt-multi-thread","macros","fs","signal"] }
 tokio-stream = "0.1"
+
+tower = { version = "0.5", features = ["util","limit"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio","postgres","uuid"] }
 
 [dev-dependencies]
 wait-timeout.workspace = true
-tower = { version = "0.5", features = ["util"] }
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio","postgres","uuid"] }

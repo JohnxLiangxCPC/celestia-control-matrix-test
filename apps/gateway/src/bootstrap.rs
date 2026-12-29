@@ -35,8 +35,8 @@ use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use uuid::Uuid;
 
 pub struct ModelService<C> {
-    keys: KeyService<C>,
-    installed: Installed,
+    pub(crate) keys: KeyService<C>,
+    pub(crate) installed: Installed,
     catalog: Catalog,
     rates: Mutex<HashMap<String, (u64, u32)>>,
     rpm: u32,
