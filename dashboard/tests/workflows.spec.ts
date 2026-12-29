@@ -131,7 +131,7 @@ test("developer can test a route and cannot manage keys", async ({ page }) => {
       json: { choices: [{ message: { content: "hello" } }] },
     });
   });
-  await page.getByLabel("Project key").fill("test-project");
+  await page.getByLabel("Project key", { exact: true }).fill("test-project");
   await page.getByText("Send request").click();
   await expect(page.getByText("hello")).toBeVisible();
   expect(writes).toEqual([]);
@@ -143,10 +143,16 @@ test("auditor sees partial failure, can retry, and has no write controls", async
   page,
 }) => {
   const writes = await login(page, "Auditor");
+  await expect(
+    page.getByText("0.0036 USD", { exact: true }).first(),
+  ).toBeVisible();
   await page.route("**/usage?*", (route) => route.abort(), { times: 1 });
   await page.getByRole("button", { name: "Refresh" }).click();
   await expect(page.getByText("No matching traces.")).toBeVisible();
   await page.getByText("Retry", { exact: true }).click();
+  await expect(
+    page.getByText("0.0036 USD", { exact: true }).first(),
+  ).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await page.getByText("Revisions", { exact: true }).click();
   await expect(page.getByText("v1")).toBeVisible();

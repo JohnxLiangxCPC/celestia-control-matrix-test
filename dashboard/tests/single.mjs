@@ -51,7 +51,9 @@ try {
     await expect(dialog).toHaveCount(0);
     stage = "trial form";
     await page.getByRole("link", { name: "Trial request" }).click();
-    await page.getByLabel("Project key").fill(body.key);
+    await expect(page).toHaveTitle("Trial request | Celestia");
+    stage = "project key field";
+    await page.getByLabel("Project key", { exact: true }).fill(body.key);
     stage = "trial result";
     await page.getByRole("button", { name: "Send request" }).click();
     await expect(page.locator("output")).toHaveText("hello");
