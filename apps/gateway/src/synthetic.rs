@@ -32,6 +32,7 @@ type Reply = Result<Json<Value>, Code>;
 
 #[derive(Default)]
 pub(crate) struct Mock {
+    pub writes: AtomicUsize,
     pub reads: AtomicUsize,
     pub dispatches: AtomicUsize,
 }
@@ -40,11 +41,17 @@ impl Backend for Mock {
         let create = rpc["method"] == "SendMessage";
         let id = if create {
             self.dispatches.fetch_add(1, Ordering::Relaxed);
-            json!(Uuid::new_v4().to_string())
+            let id = Uuid::new_v4();
+            if crate::single::drills() && rpc["params"]["message"]["scenario"] == "cancel-race" {
+                json!(format!("race-{id}"))
+            } else {
+                json!(id.to_string())
+            }
         } else {
             rpc["params"]["id"].clone()
         };
-        let state = if rpc["method"] == "CancelTask" {
+        let race = id.as_str().is_some_and(|s| s.starts_with("race-"));
+        let state = if rpc["method"] == "CancelTask" && !race {
             "TASK_STATE_CANCELED"
         } else if create {
             "TASK_STATE_WORKING"
@@ -66,7 +73,7 @@ pub(crate) fn routes(models: Arc<Models>, mock: Arc<Mock>) -> Router {
         .route("/api/v1/tasks/{id}/cancel", post(cancel))
         .with_state((models, mock))
 }
-async fn authorize(
+pub(super) async fn authorize(
     models: &Models,
     headers: &HeaderMap,
     kind: &str,
@@ -108,12 +115,43 @@ async fn mcp(
     headers: HeaderMap,
     Json(message): Json<Value>,
 ) -> Reply {
+    if crate::single::drills() && message["params"]["name"] == "github__lost_write" {
+        let mut ctx = authorize(&models, &headers, "tool", "github__lost_write").await?;
+        ctx.request_id = headers
+            .get("idempotency-key")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| Uuid::parse_str(s).ok())
+            .ok_or(Code::UNPROCESSABLE_ENTITY)?
+            .to_string();
+        return invoke_tool(models, mock, ctx, message, true).await;
+    }
     let ctx = authorize(&models, &headers, "tool", TOOL).await?;
+    mcp_for(models, mock, ctx, message).await
+}
+pub(super) async fn mcp_for(
+    models: Arc<Models>,
+    mock: Arc<Mock>,
+    ctx: ExecutionContext,
+    message: Value,
+) -> Reply {
+    invoke_tool(models, mock, ctx, message, false).await
+}
+async fn invoke_tool(
+    models: Arc<Models>,
+    mock: Arc<Mock>,
+    ctx: ExecutionContext,
+    message: Value,
+    lost_write: bool,
+) -> Reply {
     let destination = "https://github.invalid/mcp".to_string();
     let tool = Tool {
         server: "github".into(),
-        operation: "read_pr".into(),
-        effect: Effect::Read,
+        operation: if lost_write { "lost_write" } else { "read_pr" }.into(),
+        effect: if lost_write {
+            Effect::Write
+        } else {
+            Effect::Read
+        },
         version: VERSION.into(),
         destination: destination.clone(),
         input: json!({"type":"object","properties":{"pr":{"type":"integer"}},"required":["pr"],"additionalProperties":false}),
@@ -127,7 +165,13 @@ async fn mcp(
     .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
     let access = Access {
         context: &ctx,
-        tools: &[TOOL.into()].into(),
+        tools: &[if lost_write {
+            "github__lost_write"
+        } else {
+            TOOL
+        }
+        .into()]
+        .into(),
     };
     let req = Request {
         method: message["method"].as_str().ok_or(Code::BAD_REQUEST)?,
@@ -142,6 +186,10 @@ async fn mcp(
                 &ctx.request_id,
                 &Journal(models.keys.pool.clone()),
                 |_, _| async move {
+                    if lost_write {
+                        mock.writes.fetch_add(1, Ordering::Relaxed);
+                        return Err(Error::Unavailable);
+                    }
                     mock.reads.fetch_add(1, Ordering::Relaxed);
                     Ok("Synthetic PR changes documentation".into())
                 },
@@ -202,25 +250,71 @@ async fn dispatch(
                 .and_then(|v| v.to_str().ok())
                 .filter(|s| !s.is_empty() && s.len() <= 128)
                 .ok_or(Code::UNPROCESSABLE_ENTITY)?;
-            proxy
-                .send(
+            let review = params["message"]["review_pr"].as_u64();
+            if review.is_some() {
+                authorize(&models, &headers, "tool", TOOL).await?;
+                authorize(&models, &headers, "model", "review").await?;
+            }
+            let (record, fresh) = proxy
+                .send_once(
                     &agent(),
                     key,
                     params["message"].clone(),
                     jsonwebtoken::get_current_timestamp() as i64 + 300,
                 )
                 .await
+                .map_err(map_error)?;
+            if fresh && let Some(pr) = review {
+                let outcome = crate::review::execute(
+                    &proxy,
+                    models,
+                    mock.clone(),
+                    headers,
+                    record.clone(),
+                    pr,
+                )
+                .await;
+                if outcome.is_err() {
+                    let version = record.task.version;
+                    let external = record.task.upstream_id.clone();
+                    proxy.apply(record,"review-failed",version,Some(json!({"id":external,"contextId":"synthetic","status":{"state":"TASK_STATE_FAILED"}})),false).await.map_err(map_error)?;
+                }
+                return outcome;
+            }
+            Ok(record)
         }
         "GetTask" => proxy.query(&id()?).await,
-        "CancelTask" => proxy.cancel(&id()?).await,
+        "CancelTask" => {
+            let record = proxy.cancel(&id()?).await.map_err(map_error)?;
+            if crate::single::drills()
+                && let Some(external) = record.task.upstream_id.clone()
+                && external.0.starts_with("race-")
+            {
+                let version = record.task.version;
+                proxy
+                    .apply(
+                        record,
+                        "late-working",
+                        version.saturating_sub(1),
+                        Some(json!({"id":external,"status":{"state":"TASK_STATE_WORKING"}})),
+                        false,
+                    )
+                    .await
+            } else {
+                Ok(record)
+            }
+        }
         _ => return Err(Code::UNPROCESSABLE_ENTITY),
     };
-    result.map_err(|e| match e.code {
+    result.map_err(map_error)
+}
+fn map_error(e: ports::GatewayError) -> Code {
+    match e.code {
         ErrorCode::Conflict => Code::CONFLICT,
         ErrorCode::NotFound | ErrorCode::Forbidden => Code::NOT_FOUND,
         ErrorCode::InvalidContent => Code::UNPROCESSABLE_ENTITY,
         _ => Code::SERVICE_UNAVAILABLE,
-    })
+    }
 }
 async fn create(
     State(s): State<Shared>,

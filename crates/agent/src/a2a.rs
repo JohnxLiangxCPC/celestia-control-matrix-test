@@ -44,6 +44,19 @@ impl<J: TaskJournal, B: Backend> Proxy<'_, J, B> {
         message: Value,
         deadline: i64,
     ) -> Result<Record> {
+        self.send_once(agent, key, message, deadline)
+            .await
+            .map(|(record, _)| record)
+    }
+
+    /// Return dispatch ownership so a replay cannot restart child calls.
+    pub async fn send_once(
+        &self,
+        agent: &Registration,
+        key: &str,
+        message: Value,
+        deadline: i64,
+    ) -> Result<(Record, bool)> {
         if key.is_empty() || !message.is_object() {
             return Err(error(ErrorCode::InvalidContent));
         }
@@ -78,10 +91,11 @@ impl<J: TaskJournal, B: Backend> Proxy<'_, J, B> {
             )
             .await?
         {
-            return Ok(existing);
+            return Ok((existing, false));
         }
         self.request(initial, "SendMessage", json!({"message":message}))
             .await
+            .map(|r| (r, true))
     }
 
     pub async fn query(&self, id: &TaskId) -> Result<Record> {

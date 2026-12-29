@@ -252,7 +252,13 @@ async fn chat<C: Clock + Send + Sync + 'static>(
         };
         let interrupted = target.model == "interrupted";
         if stream {
-            let text = service.mock_reply;
+            let text = if context.task_id.is_some()
+                && payload["messages"][0]["content"] == "Synthetic PR changes documentation"
+            {
+                "Updates the documentation"
+            } else {
+                service.mock_reply
+            };
             return Ok(stream_response(
                 ledger,
                 id,
@@ -266,10 +272,20 @@ async fn chat<C: Clock + Send + Sync + 'static>(
             ledger.uncertain(id).await.map_err(|_| UNAVAILABLE)?;
             return Err(UNAVAILABLE);
         }
+        let event = Uuid::new_v4();
         ledger
-            .settle(id, Uuid::new_v4(), &usage)
+            .settle(id, event, &usage)
             .await
             .map_err(|_| UNAVAILABLE)?;
+        if alias == "lost-ack" && crate::single::drills() {
+            let replay = ledger
+                .settle(id, event, &usage)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            if !matches!(replay, gateway_control::quota::settle::Posting::Duplicate) {
+                return Err(UNAVAILABLE);
+            }
+        }
         return Ok(Json(json!({"id":request.to_string(),"model":alias,"object":"chat.completion",
             "choices":[{"index":0,"message":{"role":"assistant","content":service.mock_reply},"finish_reason":"stop"}],
             "usage":{"prompt_tokens":1000,"completion_tokens":200,"total_tokens":1200}})).into_response());
@@ -303,6 +319,11 @@ fn stream_response(
                 return;
             }
             if !interrupted {
+                if crate::single::drills()
+                    || std::env::var("CELESTIA_BENCHMARK").as_deref() == Ok("1")
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
                 let _=tx.send(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200}}\n\ndata: [DONE]\n\n".to_vec()).await;
             }
         });

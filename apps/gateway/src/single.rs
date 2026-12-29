@@ -32,6 +32,9 @@ impl Clock for WallClock {
 }
 pub(crate) type Models = ModelService<WallClock>;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) fn drills() -> bool {
+    std::env::var("CELESTIA_DRILLS").as_deref() == Ok("1")
+}
 const NODE: &str = "single";
 
 async fn synchronize(registry: &Registry, models: &Models, etag: &mut String) -> Result<()> {
@@ -115,12 +118,17 @@ pub async fn start() -> Result<()> {
         adapters: ["openai_compatible".into()].into(),
         bindings: ["2026-07-28".into(), "1.0".into()].into(),
     };
-    let inventory = Inventory {
+    let mut inventory = Inventory {
         nodes: [(NODE.into(), node.clone())].into(),
         secrets: ["vault://test/mock".into()].into(),
         backends: ["github".into(), "review_backend".into()].into(),
         rates: [("local".into(), "mock-text".into(), "text-v1".into())].into(),
     };
+    if drills() {
+        inventory
+            .rates
+            .insert(("capacity".into(), "mock-text".into(), "cap-v1".into()));
+    }
     let registry = Registry {
         pool,
         tenant,
@@ -146,24 +154,29 @@ pub async fn start() -> Result<()> {
             Algorithm::HS256,
         ),
     });
+    let mut catalog: gateway_llm::router::Catalog = [(
+        ("local".into(), "mock-text".into()),
+        Capabilities {
+            streaming: true,
+            text: true,
+            cancellation: true,
+            max_input_bytes: 65536,
+            max_output_tokens: 200,
+            timeout_ms: 5000,
+        },
+    )]
+    .into();
+    if drills() {
+        let caps = catalog[&("local".into(), "mock-text".into())].clone();
+        catalog.insert(("capacity".into(), "mock-text".into()), caps);
+    }
     let models = Arc::new(ModelService::new(
         KeyService {
             pool: data_pool,
             clock: WallClock,
         },
         Installed::new(node, "control".into()),
-        [(
-            ("local".into(), "mock-text".into()),
-            Capabilities {
-                streaming: true,
-                text: true,
-                cancellation: true,
-                max_input_bytes: 65536,
-                max_output_tokens: 200,
-                timeout_ms: 5000,
-            },
-        )]
-        .into(),
+        catalog,
         120000,
     ));
     let mut tag = String::new();
@@ -222,6 +235,11 @@ pub async fn start() -> Result<()> {
  .merge(models.clone().routes())
  .route("/metrics",get(move||async move{metrics.scrape(&admin_pool,tenant,&models,&mock).await}))
  .layer(ConcurrencyLimitLayer::new(32));
+    let management = if std::env::var("CELESTIA_BENCHMARK").as_deref() == Ok("1") {
+        management.nest("/_mock", crate::baseline::routes())
+    } else {
+        management
+    };
     let ingress = TcpListener::bind("0.0.0.0:8080").await?;
     let admin = TcpListener::bind(
         std::env::var("CELESTIA_ADMIN_BIND").unwrap_or_else(|_| "127.0.0.1:8081".into()),

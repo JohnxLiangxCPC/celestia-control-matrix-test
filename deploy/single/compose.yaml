@@ -18,6 +18,8 @@ services:
         condition: service_healthy
     environment:
       CELESTIA_SYNTHETIC: "1"
+      CELESTIA_DRILLS: "${CELESTIA_DRILLS:-0}"
+      CELESTIA_BENCHMARK: "${CELESTIA_BENCHMARK:-0}"
       CELESTIA_ADMIN_BIND: "0.0.0.0:8081"
       SYNTHETIC_SIGNER: ${SIGNER:?}
       DATABASE_URL: postgres://celestia_app:${DB_APP:?}@database/postgres

@@ -146,8 +146,9 @@ impl Metrics {
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut text = format!(
-            "celestia_model_calls_total {}\ncelestia_tool_reads_total {}\ncelestia_agent_dispatches_total {}\ncelestia_requests_total {}\ncelestia_active_requests {}\ncelestia_stream_cancellations_total {}\n",
+            "celestia_model_calls_total {}\ncelestia_tool_writes_total {}\ncelestia_tool_reads_total {}\ncelestia_agent_dispatches_total {}\ncelestia_requests_total {}\ncelestia_active_requests {}\ncelestia_stream_cancellations_total {}\n",
             models.calls.load(Relaxed),
+            mock.writes.load(Relaxed),
             mock.reads.load(Relaxed),
             mock.dispatches.load(Relaxed),
             self.requests.load(Relaxed),
