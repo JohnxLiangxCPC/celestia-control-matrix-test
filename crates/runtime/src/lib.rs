@@ -62,3 +62,5 @@ async fn serve(app: &str, address: SocketAddr) -> Result<(), &'static str> {
     let server = axum::serve(listener, health::routes()).with_graceful_shutdown(signal);
     server.await.map_err(|_| "server failed")
 }
+
+pub mod ports;

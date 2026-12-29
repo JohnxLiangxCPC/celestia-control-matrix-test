@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TaskProjection",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "type": "string"
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "state": {
+      "$ref": "#/$defs/TaskState"
+    },
+    "task_id": {
+      "$ref": "#/$defs/TaskId"
+    },
+    "upstream_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/UpstreamTaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "schema_version",
+    "org_id",
+    "project_id",
+    "task_id",
+    "agent_id",
+    "version",
+    "state"
+  ],
+  "$defs": {
+    "TaskId": {
+      "type": "string"
+    },
+    "TaskState": {
+      "type": "string",
+      "enum": [
+        "submitted",
+        "working",
+        "input_required",
+        "approval_required",
+        "cancel_requested",
+        "unknown",
+        "completed",
+        "failed",
+        "canceled"
+      ]
+    },
+    "UpstreamTaskId": {
+      "type": "string"
+    }
+  }
+}

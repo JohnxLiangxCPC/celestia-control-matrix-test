@@ -1,0 +1,15 @@
+{
+  "servers": [
+    {"alias":"github","tools":["read_pr","merge_pr"]},
+    {"alias":"mirror","tools":["read_pr"]}
+  ],
+  "forbidden":"github__merge_pr",
+  "timeout_ms":500,
+  "meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+  "cache":{"ttlMs":1000,"cacheScope":"private"},
+  "invalid":[
+    {"header":"Mcp-Method","value":"tools/list","method":"tools/call"},
+    {"header":"Mcp-Name","value":"merge_pr","method":"tools/call","name":"read_pr"},
+    {"header":"version","value":"2025-11-25","method":"server/discover"}
+  ]
+}

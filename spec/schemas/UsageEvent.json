@@ -1,0 +1,134 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UsageEvent",
+  "type": "object",
+  "properties": {
+    "attempt_id": {
+      "type": "string"
+    },
+    "event_id": {
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/EventKind"
+    },
+    "model": {
+      "type": "string"
+    },
+    "occurred_at": {
+      "type": "string"
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "outcome": {
+      "type": "string"
+    },
+    "pricing_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "provider": {
+      "type": "string"
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "reservation_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "usage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TokenUsage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "usage_status": {
+      "$ref": "#/$defs/UsageStatus"
+    }
+  },
+  "required": [
+    "schema_version",
+    "event_id",
+    "kind",
+    "org_id",
+    "project_id",
+    "request_id",
+    "attempt_id",
+    "reservation_id",
+    "provider",
+    "model",
+    "pricing_revision",
+    "outcome",
+    "usage_status",
+    "occurred_at"
+  ],
+  "$defs": {
+    "EventKind": {
+      "type": "string",
+      "enum": [
+        "llm.usage"
+      ]
+    },
+    "TaskId": {
+      "type": "string"
+    },
+    "TokenUsage": {
+      "type": "object",
+      "properties": {
+        "input_cached": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "input_uncached": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "output": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "input_uncached",
+        "input_cached",
+        "output"
+      ]
+    },
+    "UsageStatus": {
+      "type": "string",
+      "enum": [
+        "reported",
+        "estimated",
+        "missing"
+      ]
+    }
+  }
+}

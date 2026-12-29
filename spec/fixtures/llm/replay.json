@@ -1,0 +1,7 @@
+{
+  "text": {"choices":[{"message":{"role":"assistant","content":"hello"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}},
+  "split": ["data: {\"choices\":[{\"delta\":{\"content\":\"he", "llo\"}}]}\r", "\n\r\ndata: [DONE]\n\n"],
+  "rate_limit": {"status":429,"error":{"code":"rate_limit"}},
+  "interrupted": ["data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n","data: {"],
+  "missing_usage": {"choices":[{"message":{"role":"assistant","content":"unknown usage"}}]}
+}

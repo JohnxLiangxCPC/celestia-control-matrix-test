@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PolicySnapshot",
+  "type": "object",
+  "properties": {
+    "digest": {
+      "type": "string"
+    },
+    "expires_at": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "policies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Policy"
+      }
+    },
+    "pricing_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    }
+  },
+  "required": [
+    "schema_version",
+    "org_id",
+    "project_id",
+    "revision",
+    "digest",
+    "expires_at",
+    "pricing_revision",
+    "policies"
+  ],
+  "$defs": {
+    "Policy": {
+      "type": "object",
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deny": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "principal": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal",
+        "allow",
+        "deny"
+      ]
+    }
+  }
+}

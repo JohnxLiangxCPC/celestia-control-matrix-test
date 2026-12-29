@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolOperation",
+  "type": "object",
+  "properties": {
+    "input_digest": {
+      "type": "string"
+    },
+    "operation_id": {
+      "type": "string"
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "outcome": {
+      "$ref": "#/$defs/OperationOutcome"
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "tool": {
+      "type": "string"
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    }
+  },
+  "required": [
+    "schema_version",
+    "org_id",
+    "project_id",
+    "operation_id",
+    "tool",
+    "input_digest",
+    "version",
+    "outcome"
+  ],
+  "$defs": {
+    "OperationOutcome": {
+      "type": "string",
+      "enum": [
+        "registered",
+        "dispatched",
+        "succeeded",
+        "failed",
+        "unknown"
+      ]
+    }
+  }
+}

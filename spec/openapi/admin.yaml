@@ -1,0 +1,80 @@
+openapi: 3.1.0
+info:
+  title: Celestia admin
+  version: 1.0.0
+paths:
+  /admin/v1/orgs/{org}/projects:
+    parameters:
+    - in: path
+      name: org
+      required: true
+      schema: &id001
+        type: string
+        minLength: 1
+    get:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        name: *id001
+                      required:
+                      - id
+                      - name
+                required:
+                - data
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: *id001
+                  name: *id001
+                required:
+                - id
+                - name
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: *id001
+              required:
+              - name

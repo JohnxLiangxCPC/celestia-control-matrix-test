@@ -1,0 +1,437 @@
+openapi: 3.1.0
+info:
+  title: Celestia internal
+  version: 1.0.0
+paths:
+  /internal/v1/snapshots/{scope}:
+    parameters:
+    - in: path
+      name: scope
+      required: true
+      schema: &id001
+        type: string
+        minLength: 1
+    get:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/PolicySnapshot.json
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+        '304':
+          description: Revision unchanged
+      parameters:
+      - in: query
+        name: node_id
+        required: true
+        schema: *id001
+      - in: query
+        name: supported_versions
+        required: true
+        schema:
+          type: array
+          items: &id002
+            type: integer
+            minimum: 0
+      - in: header
+        name: If-None-Match
+        schema: *id001
+  /internal/v1/acks:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: &id003
+                type: object
+                properties:
+                  status: *id001
+                required:
+                - status
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                node_id: *id001
+                revision: *id002
+                digest: *id001
+                status: *id001
+                reason:
+                  type: string
+              required:
+              - node_id
+              - revision
+              - digest
+              - status
+              - reason
+  /internal/v1/authorize:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/ExecutionContext.json
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                credentials: *id001
+                action: *id001
+                resource: *id001
+              required:
+              - credentials
+              - action
+              - resource
+  /internal/v1/reservations:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/Reservation.json
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                request_id: *id001
+                attempt_id: *id001
+                org_id: *id001
+                project_id: *id001
+                estimate: *id001
+                currency: *id001
+                pricing_revision: *id002
+              required:
+              - request_id
+              - attempt_id
+              - org_id
+              - project_id
+              - estimate
+              - currency
+              - pricing_revision
+  /internal/v1/reservations/{id}/release:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: *id001
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: *id003
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: *id001
+                attempt_id: *id001
+              required:
+              - reason
+              - attempt_id
+  /internal/v1/usage-events:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    event_id: *id001
+                    status:
+                      enum:
+                      - accepted
+                      - duplicate
+                      - rejected
+                  required:
+                  - event_id
+                  - status
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items:
+                $ref: ../schemas/UsageEvent.json
+  /internal/v1/operations:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/ToolOperation.json
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id001
+                tool: *id001
+                input_digest: *id001
+              required:
+              - operation_id
+              - tool
+              - input_digest
+  /internal/v1/operations/{id}:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: *id001
+    patch:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: ../schemas/ToolOperation.json
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_version: *id002
+                outcome: *id001
+              required:
+              - expected_version
+              - outcome
+  /internal/v1/delegations:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  token: *id001
+                required:
+                - token
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                task_id: *id001
+                audience: *id001
+                expires_at: *id002
+                scope:
+                  type: array
+                  items: *id001
+              required:
+              - task_id
+              - audience
+              - expires_at
+              - scope
+  /internal/v1/tasks:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: &id004
+                $ref: ../schemas/TaskProjection.json
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: *id004
+  /internal/v1/tasks/{id}:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: *id001
+    get:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: *id004
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+    patch:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema: *id004
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_version: *id002
+                state: *id001
+              required:
+              - expected_version
+              - state

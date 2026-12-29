@@ -1,0 +1,6 @@
+{
+  "code": "budget_exceeded",
+  "message": "Project limit reached",
+  "request_id": "req_01",
+  "retryable": false
+}

@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ExecutionContext",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delegation_depth": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 255,
+      "minimum": 0
+    },
+    "key_id": {
+      "type": "string"
+    },
+    "org_id": {
+      "type": "string"
+    },
+    "parent_task_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "policy_revision": {
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "principal_id": {
+      "type": "string"
+    },
+    "project_id": {
+      "type": "string"
+    },
+    "request_id": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "integer",
+      "format": "uint8",
+      "maximum": 1,
+      "minimum": 1
+    },
+    "subject_id": {
+      "type": "string"
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TaskId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "trace_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "request_id",
+    "trace_id",
+    "org_id",
+    "project_id",
+    "principal_id",
+    "subject_id",
+    "key_id",
+    "delegation_depth",
+    "policy_revision"
+  ],
+  "$defs": {
+    "TaskId": {
+      "type": "string"
+    }
+  }
+}

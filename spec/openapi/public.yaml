@@ -1,0 +1,99 @@
+openapi: 3.1.0
+info:
+  title: Celestia public
+  version: 1.0.0
+paths:
+  /v1/chat/completions:
+    post:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: &id001
+                    type: string
+                    minLength: 1
+                  choices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        message:
+                          type: object
+                          properties:
+                            role: *id001
+                            content: *id001
+                          required:
+                          - role
+                          - content
+                      required:
+                      - message
+                required:
+                - id
+                - choices
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: *id001
+                messages:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      role: *id001
+                      content: *id001
+                    required:
+                    - role
+                    - content
+              required:
+              - model
+              - messages
+  /v1/models:
+    get:
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                      required:
+                      - id
+                required:
+                - data
+        default:
+          description: Failure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    $ref: ../schemas/GatewayError.json
+                required:
+                - error

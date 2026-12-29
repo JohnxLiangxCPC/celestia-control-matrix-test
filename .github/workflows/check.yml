@@ -12,6 +12,13 @@ jobs:
           persist-credentials: false
       - run: rustc --version
       - run: cargo fmt --all -- --check
+      - run: python3 ci/boundaries.py
+      - run: python3 -m pip install PyYAML==6.0.3 jsonschema==4.26.0
+      - run: python3 ci/contracts.py
+      - name: Require reproducible schemas
+        run: |
+          cargo run --locked -p gateway-contracts --example schemas
+          test -z "$(git status --porcelain -- spec/schemas)"
       - run: cargo check --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked -- --nocapture
