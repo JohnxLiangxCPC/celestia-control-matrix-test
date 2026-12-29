@@ -16,3 +16,6 @@ tokio-stream = "0.1"
 
 [dev-dependencies]
 wait-timeout.workspace = true
+
+[features]
+conditional-poll = ["gateway-runtime/conditional-poll"]

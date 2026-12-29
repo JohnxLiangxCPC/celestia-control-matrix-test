@@ -71,12 +71,24 @@ impl Replica {
     async fn refresh(&self) -> Result<()> {
         let id = &self.client.node;
         let route = format!("/internal/v1/snapshots/{PROJECT}?node_id={id}&supported_versions=1");
+        let previous = self.installed.read(now());
+        let tag = previous
+            .as_ref()
+            .filter(|_| cfg!(feature = "conditional-poll"))
+            .map(|v| v.digest.as_str());
         let reply = self
             .client
-            .rpc(Method::GET, &route, Value::Null)
+            .rpc_with_tag(Method::GET, &route, Value::Null, tag)
             .await
             .map_err(|_| "snapshot unavailable")?;
-        let env: Envelope = serde_json::from_value(reply["envelope"].clone())?;
+        let env: Envelope = if reply.is_null() {
+            let env = previous
+                .filter(|env| env.revision.expires_at > now())
+                .ok_or("no usable snapshot")?;
+            (*env).clone()
+        } else {
+            serde_json::from_value(reply["envelope"].clone())?
+        };
         let ack = self.installed.apply("control", env, &self.inventory, now());
         self.client.rpc(Method::POST,"/internal/v1/acks",json!({"node_id":id,"revision":ack.revision,"digest":ack.digest,"status":if ack.accepted{"accepted"}else{"rejected"},"reason":ack.reason.unwrap_or_default()})).await.map_err(|_|"ack failed")?;
         if !ack.accepted {
@@ -96,7 +108,7 @@ impl Replica {
         if !self.healthy() {
             return Err(Code::SERVICE_UNAVAILABLE);
         }
-        let snapshot = self
+        let mut snapshot = self
             .installed
             .read(now())
             .ok_or(Code::SERVICE_UNAVAILABLE)?;
@@ -105,7 +117,25 @@ impl Replica {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Code::UNAUTHORIZED)?;
-        let response=self.client.rpc(Method::POST,"/internal/v1/authorize",json!({"credentials":credentials,"resource":resource,"action":action,"revision":snapshot.revision.revision})).await?;
+        let authorize = |revision: u64| {
+            self.client.rpc(Method::POST,"/internal/v1/authorize",
+            json!({"credentials":credentials,"resource":resource,"action":action,"revision":revision}))
+        };
+        let response = match authorize(snapshot.revision.revision).await {
+            // Only a definitive pre-dispatch policy mismatch is retryable.
+            // Delegations are single use and must never be replayed.
+            Err(Code::PRECONDITION_FAILED) if !credentials.starts_with("dg_") => {
+                self.refresh()
+                    .await
+                    .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+                snapshot = self
+                    .installed
+                    .read(now())
+                    .ok_or(Code::SERVICE_UNAVAILABLE)?;
+                authorize(snapshot.revision.revision).await?
+            }
+            reply => reply?,
+        };
         let ctx: ExecutionContext =
             serde_json::from_value(response).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
         if ctx.scope != snapshot.revision.payload.scope

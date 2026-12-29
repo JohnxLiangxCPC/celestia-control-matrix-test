@@ -156,6 +156,15 @@ impl Client {
         path: &str,
         input: Value,
     ) -> std::result::Result<Value, StatusCode> {
+        self.rpc_with_tag(method, path, input, None).await
+    }
+    pub(crate) async fn rpc_with_tag(
+        &self,
+        method: Method,
+        path: &str,
+        input: Value,
+        tag: Option<&str>,
+    ) -> std::result::Result<Value, StatusCode> {
         let failed = StatusCode::SERVICE_UNAVAILABLE;
         if !path.starts_with("/internal/v1/") {
             return Err(failed);
@@ -186,13 +195,15 @@ impl Client {
             } else {
                 Body::from(input.to_string())
             };
-            let request = Request::builder()
+            let mut request = Request::builder()
                 .method(method.clone())
                 .uri(path)
                 .header("host", host)
-                .header("content-type", "application/json")
-                .body(body)
-                .map_err(|_| failed)?;
+                .header("content-type", "application/json");
+            if let Some(digest) = tag {
+                request = request.header("if-none-match", format!("\"{digest}\""));
+            }
+            let request = request.body(body).map_err(|_| failed)?;
             return timeout(Duration::from_secs(10), async {
                 let reply = sender.send_request(request).await.map_err(|_| failed)?;
                 if reply.status() == StatusCode::NOT_MODIFIED {

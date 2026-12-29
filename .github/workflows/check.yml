@@ -92,6 +92,13 @@ jobs:
       - run: python3 tests/e2e/admission.py
       - run: bash deploy/single/run.sh up
       - run: python3 tests/e2e/replication.py
+      - run: python3 tests/e2e/renewal.py
+      - run: python3 tests/e2e/faults.py
+      - run: python3 tests/e2e/failover.py
+      - run: bash deploy/cluster/canary.sh
+      - run: python3 tests/e2e/mixed.py
+      - name: Verify mixed traffic driver and restore on short fixture
+        run: python3 tests/e2e/soak.py --smoke
       - if: always()
         run: bash deploy/single/run.sh destroy
       - if: always()

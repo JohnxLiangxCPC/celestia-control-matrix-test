@@ -102,8 +102,11 @@ impl App {
         if ctx.scope != revision.payload.scope {
             return Err(Code::NOT_FOUND);
         }
-        if revision.expires_at <= now() || body["revision"].as_u64() != Some(revision.revision) {
+        if revision.expires_at <= now() {
             return Err(FAIL);
+        }
+        if body["revision"].as_u64() != Some(revision.revision) {
+            return Err(Code::PRECONDITION_FAILED);
         }
         if ctx.delegation_depth > 0 && ctx.policy_revision != revision.revision {
             return Err(DENY);
