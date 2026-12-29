@@ -43,3 +43,4 @@ pub mod task;
 pub use task::{TaskId, TaskProjection, TaskState, UpstreamTaskId};
 pub mod error;
 pub use error::{ErrorCode, GatewayError};
+pub mod registry;

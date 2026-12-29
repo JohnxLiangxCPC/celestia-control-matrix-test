@@ -1,0 +1,10 @@
+{
+  "scope": {"org_id":"aaaaaaaa-0000-0000-0000-000000000000","project_id":"aaaaaaaa-0000-0000-0000-000000000000"},
+  "providers":{"local":{"adapter":"openai_compatible","secret_ref":"vault://test/mock"}},
+  "routes":{"review":[{"provider":"local","model":"mock-text","rate_id":"text-v1","priority":1,"weight":100}]},
+  "fallbacks":{},
+  "tools":[{"name":"github__read_pr","backend":"github","version":"2026-07-28"}],
+  "agents":[{"name":"review","backend":"review_backend","version":"1.0"}],
+  "policies":[{"principal":"reviewer","allow":["model:review","tool:github__read_pr"],"deny":["tool:github__merge_pr"]}],
+  "nodes":["east","west"]
+}

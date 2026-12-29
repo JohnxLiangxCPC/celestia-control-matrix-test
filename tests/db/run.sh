@@ -46,6 +46,7 @@ if sql -v org="$owner" -v member="$owner" < scripts/bootstrap-owner.sql 2>/dev/n
     exit 1
 fi
 sql < tests/db/bootstrap-check.sql
+sql < migrations/0002_registry_revisions.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"
-cargo test --locked -p gateway-control --test identity -- --ignored --nocapture
+cargo test --locked -p gateway-control --test identity --test config -- --ignored --nocapture
