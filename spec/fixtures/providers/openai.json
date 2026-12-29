@@ -1,0 +1,6 @@
+{
+  "request":{"model":"mock-text","messages":[{"role":"user","content":"weather"}],"max_tokens":64},
+  "response":{"model":"mock-text","choices":[{"message":{"role":"assistant","content":"sunny","tool_calls":[{"id":"1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"Taipei\"}"}}]}}],"usage":{"prompt_tokens":30,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens":5}},
+  "stream":[{"choices":[{"delta":{"content":"sunny"}}]},{"choices":[],"usage":{"prompt_tokens":30,"prompt_tokens_details":{"cached_tokens":10},"completion_tokens":5}}],
+  "error":{"error":{"type":"rate_limit_error","message":"synthetic"}}
+}

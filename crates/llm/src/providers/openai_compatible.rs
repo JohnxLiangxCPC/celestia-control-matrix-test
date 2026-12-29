@@ -80,3 +80,39 @@ pub fn validate(body: &[u8]) -> Result<Value, Invalid> {
     }
     Ok(payload)
 }
+
+pub fn decode(value: &Value) -> super::Result<Vec<super::Event>> {
+    use super::{DecodeError, Event, inclusive_usage, optional_count, text, tool};
+    if value["error"]["type"] == "rate_limit_error" {
+        return Ok(vec![Event::RateLimited]);
+    }
+    let mut events = vec![];
+    for choice in value["choices"].as_array().ok_or(DecodeError::Invalid)? {
+        let message = choice.get("message").unwrap_or(&choice["delta"]);
+        if let Some(content) = message.get("content").filter(|v| !v.is_null()) {
+            events.push(Event::Text(text(content)?))
+        }
+        if let Some(calls) = message.get("tool_calls") {
+            if choice.get("delta").is_some() {
+                return Err(DecodeError::Unsupported);
+            }
+            for call in calls.as_array().ok_or(DecodeError::Invalid)? {
+                let function = &call["function"];
+                let args = serde_json::from_str(&text(&function["arguments"])?)
+                    .map_err(|_| DecodeError::Invalid)?;
+                events.push(tool(&function["name"], &args)?);
+            }
+        }
+    }
+    if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
+        events.push(inclusive_usage(
+            &u["prompt_tokens"],
+            optional_count(&u["prompt_tokens_details"], "cached_tokens")?,
+            &u["completion_tokens"],
+        )?);
+    }
+    if events.is_empty() {
+        return Err(DecodeError::Unsupported);
+    }
+    Ok(events)
+}

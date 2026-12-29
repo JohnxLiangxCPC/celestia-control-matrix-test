@@ -1,0 +1,6 @@
+{
+  "request":{"contents":[{"role":"user","parts":[{"text":"weather"}]}],"generationConfig":{"maxOutputTokens":64}},
+  "response":{"modelVersion":"mock-text","candidates":[{"content":{"role":"model","parts":[{"text":"sunny"},{"functionCall":{"name":"weather","args":{"city":"Taipei"}}}]}}],"usageMetadata":{"promptTokenCount":30,"cachedContentTokenCount":10,"candidatesTokenCount":5}},
+  "stream":[{"candidates":[{"content":{"role":"model","parts":[{"text":"sunny"}]}}]},{"usageMetadata":{"promptTokenCount":30,"cachedContentTokenCount":10,"candidatesTokenCount":5}}],
+  "error":{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"synthetic"}}
+}
