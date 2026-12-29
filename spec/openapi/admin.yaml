@@ -1355,6 +1355,75 @@ paths:
                 - applied
                 - nodes
         default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/session:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectSession
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  actor: *id001
+                  name: *id004
+                  role: *id004
+                  permissions:
+                    type: array
+                    items:
+                      type: string
+                      enum:
+                      - Members
+                      - Keys
+                      - Drafts
+                      - Publish
+                      - Budgets
+                      - Audit
+                      - Use
+                      - OwnTasks
+                      - Approve
+                required:
+                - actor
+                - name
+                - role
+                - permissions
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/current:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectCurrent
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  revision: *id002
+                  draft: *id010
+                required:
+                - revision
+                - draft
+        default: *id003
   /admin/v1/orgs/{org}/projects/{project}/usage:
     parameters:
     - name: org
@@ -1377,7 +1446,75 @@ paths:
                 properties:
                   data:
                     type: array
-                    items: *id010
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        state: *id004
+                        estimate: *id004
+                        posted: *id004
+                        rate_id: *id004
+                        created_at: *id004
+                        currency: *id004
+                      required:
+                      - id
+                      - state
+                      - estimate
+                      - posted
+                      - rate_id
+                      - created_at
+                      - currency
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/balances:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectBalances
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        starts_at: *id004
+                        ends_at: *id004
+                        held: *id004
+                        spent: *id004
+                        overage: *id004
+                        currency: *id004
+                        ceiling: *id004
+                      required:
+                      - id
+                      - starts_at
+                      - ends_at
+                      - held
+                      - spent
+                      - overage
+                      - currency
+                      - ceiling
                   next_cursor:
                     type:
                     - integer
@@ -1409,7 +1546,22 @@ paths:
                 properties:
                   data:
                     type: array
-                    items: *id010
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        actor: *id001
+                        action: *id004
+                        resource: *id001
+                        created_at: *id004
+                        changes: *id010
+                      required:
+                      - id
+                      - actor
+                      - action
+                      - resource
+                      - created_at
+                      - changes
                   next_cursor:
                     type:
                     - integer
@@ -1441,7 +1593,65 @@ paths:
                 properties:
                   data:
                     type: array
-                    items: *id010
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        agent_id: *id004
+                        state: *id004
+                        version: *id002
+                      required:
+                      - id
+                      - agent_id
+                      - state
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/traces:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: getProjectsProjectTraces
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        task_id: *id001
+                        trace_id: *id004
+                        action: *id004
+                        outcome: *id004
+                        created_at: *id004
+                      required:
+                      - id
+                      - task_id
+                      - trace_id
+                      - action
+                      - outcome
+                      - created_at
                   next_cursor:
                     type:
                     - integer
@@ -1477,7 +1687,22 @@ paths:
                 properties:
                   data:
                     type: array
-                    items: *id010
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        task_id: *id001
+                        trace_id: *id004
+                        action: *id004
+                        outcome: *id004
+                        created_at: *id004
+                      required:
+                      - id
+                      - task_id
+                      - trace_id
+                      - action
+                      - outcome
+                      - created_at
                   next_cursor:
                     type:
                     - integer

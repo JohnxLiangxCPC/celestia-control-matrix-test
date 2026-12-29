@@ -16,6 +16,41 @@ impl Session<'_> {
         let kind = path.first().ok_or(MISSING)?;
         let mut by_id = None;
         let query = match path {
+            ["session"] => {
+                let allowed: Vec<_> = [
+                    Members, Keys, Drafts, Publish, Budgets, Audit, Use, OwnTasks, Approve,
+                ]
+                .into_iter()
+                .filter(|p| self.role.permits(*p))
+                .map(|p| format!("{p:?}"))
+                .collect();
+                let project: String =
+                    sqlx::query_scalar("SELECT name FROM celestia.projects WHERE project_id=$1")
+                        .bind(self.scope.project)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                tx.commit().await?;
+                return Ok(
+                    json!({"actor":self.actor.to_string(),"role":format!("{:?}",self.role),"permissions":allowed,"name":project}),
+                );
+            }
+            ["current"] => {
+                self.require(Drafts)?;
+                let row: Option<(i64,String)> = sqlx::query_as("SELECT revision,(envelope->'revision'->'payload')::text FROM celestia.revisions ORDER BY revision DESC LIMIT 1")
+                    .fetch_optional(&mut *tx).await?;
+                tx.commit().await?;
+                let (revision, raw) = row.unwrap_or((0, "{}".into()));
+                let draft: Value = serde_json::from_str(&raw).map_err(|_| INVALID)?;
+                return Ok(json!({"revision":revision,"draft":draft}));
+            }
+            ["traces"] => {
+                self.require(Audit)?;
+                "SELECT request_id AS id,trace_id,task_id,action,outcome,created_at FROM celestia.task_traces WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+            }
+            ["balances"] => {
+                self.require(Audit)?;
+                "SELECT window_id AS id,starts_at,ends_at,ceiling::text,held::text,spent::text,currency,greatest(spent-ceiling,0)::text AS overage FROM celestia.budget_windows WHERE rank=1 AND starts_at<to_timestamp($2) AND ends_at>to_timestamp($1)"
+            }
             ["members"] => {
                 self.require(Members)?;
                 "SELECT u.user_id AS id,u.subject,m.is_owner,r.role,r.version FROM celestia.users u JOIN celestia.memberships m USING(org_id,user_id) LEFT JOIN celestia.role_bindings r USING(org_id,user_id)"
@@ -31,7 +66,7 @@ impl Session<'_> {
             }
             ["audit"] => {
                 self.require(Audit)?;
-                "SELECT id,action,resource,created_at,changes FROM celestia.audit_events WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+                "SELECT id,actor,action,resource,created_at,changes FROM celestia.audit_events WHERE created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
             }
             ["tasks"] => {
                 self.require(OwnTasks)?;
@@ -40,7 +75,7 @@ impl Session<'_> {
             ["traces", trace] => {
                 self.require(Audit)?;
                 by_id = Some(*trace);
-                "SELECT request_id AS id,task_id,action,outcome,created_at FROM celestia.task_traces WHERE trace_id=$4 AND created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
+                "SELECT request_id AS id,trace_id,task_id,action,outcome,created_at FROM celestia.task_traces WHERE trace_id=$4 AND created_at>=to_timestamp($1) AND created_at<to_timestamp($2)"
             }
             ["revisions"] => {
                 self.require(Audit)?;

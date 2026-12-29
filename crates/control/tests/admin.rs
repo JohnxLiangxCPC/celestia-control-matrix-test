@@ -129,6 +129,14 @@ impl Client {
 #[ignore = "requires disposable PostgreSQL"]
 async fn management_round_trip() {
     let client = Client::new().await;
+    let session = client.call("GET", "session", Value::Null, None, 200).await;
+    assert_eq!(session["role"], "Owner");
+    assert!(
+        session["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Publish"))
+    );
     let saved = client
         .call(
             "POST",
@@ -178,6 +186,9 @@ async fn management_round_trip() {
         "audit",
         "usage",
         "tasks",
+        "current",
+        "balances",
+        "traces",
         "traces/test",
         "revisions",
     ] {

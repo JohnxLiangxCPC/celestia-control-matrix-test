@@ -30,3 +30,23 @@ jobs:
       - run: cargo build --workspace --bins --locked
       - run: bash tests/db/run.sh
       - run: bash tests/e2e/review_pr.sh
+  dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build and exercise browser workflows
+        working-directory: dashboard
+        env:
+          CHROME_BIN: /usr/bin/google-chrome
+        run: |
+          npm install --global npm@11.19.1
+          npm ci
+          npm run generate
+          npm run build
+          npm test
