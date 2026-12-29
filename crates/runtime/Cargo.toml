@@ -1,0 +1,10 @@
+[package]
+name = "gateway-runtime"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gateway-contracts.workspace = true
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1"] }
+tokio = { version = "1", features = ["rt", "net", "signal", "macros", "time"] }

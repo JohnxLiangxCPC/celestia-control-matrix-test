@@ -1,0 +1,13 @@
+[package]
+name = "mcp-gateway"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gateway-runtime.workspace = true
+gateway-mcp.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+wait-timeout.workspace = true

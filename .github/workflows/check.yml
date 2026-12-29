@@ -1,0 +1,23 @@
+name: Workspace
+on: push
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked -- --nocapture
+      - name: Require five process tests
+        run: |
+          for app in gateway llm-gateway agent-gateway mcp-gateway control-plane; do
+            cargo test --locked -p "$app" --test smoke -- --list | grep -Fx 'startup_and_shutdown: test'
+          done
+      - run: cargo build --workspace --bins --locked
