@@ -51,6 +51,9 @@ impl Session<'_> {
         }
         let confirmed = input["confirm"] == true;
         let post = method == Method::POST;
+        if !post && let ["reconciliations", id] = parts {
+            return self.assign(uuid(id)?, input, version(headers)?).await;
+        }
         let actor = self.actor;
         let now = jsonwebtoken::get_current_timestamp();
         if parts.first() == Some(&"keys") && post {

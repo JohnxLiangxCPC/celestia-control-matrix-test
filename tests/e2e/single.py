@@ -23,7 +23,15 @@ client = build_opener(ProxyHandler({}), LocalOnly())
 
 
 def request(
-    path, token="", body=None, expected=200, headers=None, admin=False, *, port=None
+    path,
+    token="",
+    body=None,
+    expected=200,
+    headers=None,
+    admin=False,
+    *,
+    port=None,
+    method=None,
 ):
     target = ADMIN if admin or path.startswith("/admin/") else DATA
     if port is not None:
@@ -33,7 +41,9 @@ def request(
         values["Authorization"] = "Bearer " + token
     raw = json.dumps(body).encode() if body is not None else None
     try:
-        response = client.open(Request(target + path, raw, values), timeout=10)
+        response = client.open(
+            Request(target + path, raw, values, method=method), timeout=10
+        )
     except HTTPError as error:
         response = error
     with response:

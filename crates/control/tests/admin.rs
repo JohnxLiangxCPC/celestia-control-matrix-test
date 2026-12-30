@@ -119,6 +119,9 @@ impl Client {
             .oneshot(builder.body(Body::from(input.to_string())).unwrap())
             .await
             .unwrap();
+        if status == 0 {
+            return json!(response.status().as_u16());
+        }
         assert_eq!(response.status(), status, "{verb} {path}");
         let bytes = to_bytes(response.into_body(), 1_048_576).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
@@ -332,4 +335,145 @@ async fn expired_tampered_and_concurrent_approvals() {
         }
     }
     assert_eq!(successes, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL after the accounting fixtures"]
+async fn review_pending() {
+    use gateway_control::quota::{Ledger, reserve::Hold};
+    use gateway_runtime::ports::TokenUsage;
+    let (pool, scope) = setup().await;
+    let ledger = Ledger {
+        pool: pool.clone(),
+        tenant: scope,
+    };
+    let client = Client::new().await;
+    let mut ids = vec![];
+    for _ in 0..2 {
+        let hold = Hold {
+            request: Uuid::new_v4(),
+            attempt: Uuid::new_v4(),
+            key: None,
+            task: None,
+            rate: "text-v1".into(),
+            estimate: "0.01".parse().unwrap(),
+        };
+        let id = ledger.reserve(&hold, 1_769_903_999).await.unwrap();
+        assert!(ledger.dispatch(id).await.unwrap());
+        ledger.uncertain(id).await.unwrap();
+        ids.push(id);
+    }
+    let assigned = ids[0];
+    let path = format!("reconciliations/{assigned}");
+    let edit = json!({"reason":"investigate","confirm":true,"assignee":A,"next_action":"verify_usage","due_in_minutes":60});
+    client.call("PATCH", &path, edit.clone(), None, 412).await;
+    let mut illegal = edit.clone();
+    illegal["state"] = json!("released");
+    client.call("PATCH", &path, illegal, Some(0), 422).await;
+    let (left, right) = tokio::join!(
+        client.call("PATCH", &path, edit.clone(), Some(0), 0),
+        client.call("PATCH", &path, edit.clone(), Some(0), 0)
+    );
+    assert!((left == 200 && right == 412) || (left == 412 && right == 200));
+    let mut tx = scope.begin(&pool).await.unwrap();
+    let counts:(i64,i64,i64)=sqlx::query_as(
+        "SELECT (SELECT count(*) FROM celestia.audit_events WHERE resource=$1 AND action='reconciliation.assign'),
+          (SELECT count(*) FROM celestia.outbox WHERE kind='reconciliation.assigned' AND payload->>'reservation_id'=$1::uuid::text),
+          (SELECT count(*) FROM celestia.ledger_entries WHERE reservation_id=$1)")
+        .bind(assigned).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(counts, (1, 1, 0));
+    sqlx::query("UPDATE celestia.reconciliation_reviews SET due_at=now()-interval '1 minute' WHERE reservation_id=$1").bind(assigned).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let other = Uuid::parse_str("bbbbbbbb-0000-0000-0000-000000000000").unwrap();
+    let mut foreign = Tenant {
+        org: other,
+        project: other,
+    }
+    .begin(&pool)
+    .await
+    .unwrap();
+    let hidden: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM celestia.reconciliation_reviews WHERE reservation_id=$1",
+    )
+    .bind(assigned)
+    .fetch_one(&mut *foreign)
+    .await
+    .unwrap();
+    assert_eq!(hidden, 0);
+    foreign.commit().await.unwrap();
+    let mine = client
+        .call("GET", "reconciliations?filter=mine", Value::Null, None, 200)
+        .await;
+    assert!(
+        mine["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == json!(assigned) && r["overdue"] == true && r["version"] == 1)
+    );
+    let page = client
+        .call("GET", "reconciliations?limit=1", Value::Null, None, 200)
+        .await;
+    let second = client
+        .call(
+            "GET",
+            &format!(
+                "reconciliations?limit=1&after={}",
+                page["next"].as_str().unwrap()
+            ),
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    assert_ne!(page["data"][0]["id"], second["data"][0]["id"]);
+    let mut auditor = Client::new().await;
+    client.call("POST","org/members",json!({"confirm":true,"subject":"reconciliation-auditor","role":"auditor","reason":"review"}),None,200).await;
+    auditor.principal = "reconciliation-auditor";
+    auditor
+        .call(
+            "GET",
+            "reconciliations?filter=overdue",
+            Value::Null,
+            None,
+            200,
+        )
+        .await;
+    auditor
+        .call("PATCH", &path, edit.clone(), Some(1), 403)
+        .await;
+    let mut unassignable = edit.clone();
+    unassignable["assignee"] = json!(other);
+    client
+        .call("PATCH", &path, unassignable, Some(1), 422)
+        .await;
+    let saved = client
+        .call("PATCH", &path, edit.clone(), Some(1), 200)
+        .await;
+    assert_eq!(saved["version"], 2);
+    for id in ids {
+        ledger
+            .settle(
+                id,
+                Uuid::new_v4(),
+                &TokenUsage {
+                    input_uncached: 1,
+                    input_cached: 0,
+                    output: 1,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    client.call("PATCH", &path, edit, Some(2), 404).await;
+    let after = client
+        .call("GET", "reconciliations?filter=mine", Value::Null, None, 200)
+        .await;
+    assert!(
+        !after["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == json!(assigned))
+    );
 }

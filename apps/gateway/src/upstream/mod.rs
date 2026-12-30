@@ -1,5 +1,7 @@
 //! Explicit operator-configured upstream mode. Synthetic profiles never load these bindings.
+mod health;
 mod relay;
+pub(crate) mod telemetry;
 mod transport;
 use crate::{bootstrap::ModelService, single::WallClock};
 use axum::{
@@ -44,6 +46,7 @@ struct Settings {
     project: Uuid,
     node: String,
     rpm: u32,
+    otlp_http: Option<std::net::SocketAddr>,
     bindings: Vec<Binding>,
 }
 
@@ -192,6 +195,7 @@ pub async fn router<C: Clock + Send + Sync + 'static>(
         cfg.rpm,
     );
     service.upstreams = Some(bindings);
+    service.exporter = telemetry::Exporter::new(cfg.otlp_http)?;
     let mut tag = String::new();
     refresh(&service, &registry, &mut tag)
         .await

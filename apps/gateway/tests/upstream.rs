@@ -46,6 +46,11 @@ async fn authenticated_provider() {
     draft.policies[0].allow = vec!["model:review".into()];
     draft.policies[0].deny.clear();
     draft.routes.get_mut("review").unwrap()[0].rate_id = "text-v2".into();
+    let mut secondary = draft.routes["review"][0].clone();
+    secondary.model = "interrupted".into();
+    secondary.rate_id = "interrupted-v2".into();
+    secondary.priority = 2;
+    draft.routes.get_mut("review").unwrap().push(secondary);
     draft.nodes = ["direct".into()].into();
     let node = Node {
         id: "direct".into(),
@@ -59,7 +64,15 @@ async fn authenticated_provider() {
         inventory: Inventory {
             nodes: [("direct".into(), node)].into(),
             secrets: ["vault://test/mock".into()].into(),
-            rates: [("local".into(), "mock-text".into(), "text-v2".into())].into(),
+            rates: [
+                (
+                    "local".into(),
+                    "interrupted".into(),
+                    "interrupted-v2".into(),
+                ),
+                ("local".into(), "mock-text".into(), "text-v2".into()),
+            ]
+            .into(),
             ..Default::default()
         },
     };
@@ -92,6 +105,23 @@ async fn authenticated_provider() {
     .await
     .unwrap();
 
+    let other = KeyService {
+        pool: pool.clone(),
+        clock: Now,
+    }
+    .issue(
+        scope,
+        scope.org,
+        Issue {
+            principal: scope.org,
+            permissions: vec!["model:review".into()],
+            expires_ms: ((FEB + 300) * 1000) as i64,
+            idempotency_key: format!("second-{expected}"),
+            rotate: None,
+        },
+    )
+    .await
+    .unwrap();
     let mut child = Command::new("python3")
         .arg("../../tests/e2e/provider.py")
         .env_remove("CELESTIA_TEST_URL")
@@ -104,7 +134,21 @@ async fn authenticated_provider() {
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     let binding: Value = serde_json::from_str(&line).unwrap();
-    let mut cfg = json!({"org":ORG,"project":ORG,"node":"direct","rpm":100,"bindings":[binding]});
+    let mut other_binding = binding.clone();
+    other_binding["model"] = json!("interrupted");
+    other_binding["rate_id"] = json!("interrupted-v2");
+    let (send, mut events) = tokio::sync::mpsc::channel::<Value>(128);
+    let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = collector.local_addr().unwrap();
+    let handler = axum::Router::new().route(
+        "/v1/traces",
+        axum::routing::post(move |payload: axum::Json<Value>| async move {
+            let _ = send.send(payload.0).await;
+            axum::Json(json!({}))
+        }),
+    );
+    let sink = tokio::spawn(async move { axum::serve(collector, handler).await.unwrap() });
+    let mut cfg = json!({"org":ORG,"project":ORG,"node":"direct","rpm":100,"otlp_http":address,"bindings":[binding,other_binding]});
     let app = gateway::upstream::router(pool.clone(), Now, &serde_json::to_vec(&cfg).unwrap())
         .await
         .unwrap();
@@ -120,7 +164,7 @@ async fn authenticated_provider() {
     writeln!(
         child.stdin.take().unwrap(),
         "{}",
-        json!({"port":port,"key":issue.plaintext.unwrap()})
+        json!({"port":port,"key":issue.plaintext.unwrap(),"second":other.plaintext.unwrap()})
     )
     .unwrap();
     let result = tokio::task::spawn_blocking(move || {
@@ -140,9 +184,9 @@ async fn authenticated_provider() {
 
     let mut tx = scope.begin(&pool).await.unwrap();
     let expected = if std::env::var("CELESTIA_TEST_SDK").as_deref() == Ok("0") {
-        9_i64
+        11_i64
     } else {
-        13_i64
+        15_i64
     };
     let totals:(i64,i64,i64,i64,String)=sqlx::query_as(
         "SELECT count(DISTINCT r.attempt_id),count(DISTINCT r.request_id),
@@ -153,10 +197,10 @@ async fn authenticated_provider() {
     assert_eq!(
         totals,
         (
-            expected + 5,
-            expected + 5,
+            expected + 6,
+            expected + 6,
             expected,
-            5,
+            6,
             format!("0.{:012}", 84_000_000 * expected)
         )
     );
@@ -164,8 +208,62 @@ async fn authenticated_provider() {
         "SELECT count(*) FROM celestia.reservations r JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
          JOIN celestia.usage_events u ON (u.org_id,u.project_id,u.reservation_id,u.event_id)=
          (r.org_id,r.project_id,r.reservation_id,l.entry_id)
-         WHERE r.key_id=$1 AND r.rate_id='text-v2' AND l.amount=0.000084
+         WHERE r.key_id=$1 AND r.rate_id IN ('text-v2','interrupted-v2') AND l.amount=0.000084
            AND u.input_uncached=8 AND u.input_cached=2 AND u.output=3")
         .bind(issue.id).fetch_one(&mut *tx).await.unwrap();
     assert_eq!(posted, expected);
+    let switched:i64=sqlx::query_scalar("SELECT count(*) FROM celestia.reservations WHERE key_id=$1 AND rate_id='interrupted-v2' AND state='posted'").bind(issue.id).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(switched, 1);
+    tx.commit().await.unwrap();
+
+    let mut slow = false;
+    for _ in 0..expected + 1 {
+        let sample = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let next = events.recv().await.unwrap();
+                let wire = next.to_string();
+                for marker in [
+                    "Bearer",
+                    "mock-text",
+                    "lookup",
+                    "opaque",
+                    "question",
+                    "ct.",
+                    ORG,
+                ] {
+                    assert!(!wire.contains(marker));
+                }
+                let spans = &next["resourceSpans"][0]["scopeSpans"][0]["spans"];
+                if spans[0]["status"]["code"] == 1 {
+                    break spans.clone();
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let spans = sample.as_array().unwrap();
+        assert_eq!(
+            spans
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "model.request",
+                "model.authorization",
+                "model.routing",
+                "model.reservation",
+                "model.first_output",
+                "model.receiving",
+                "model.settlement"
+            ]
+        );
+        for span in &spans[1..] {
+            assert_eq!(span["parentSpanId"], spans[0]["spanId"]);
+            assert_eq!(span["traceId"], spans[0]["traceId"]);
+        }
+        let ns = |k: &str| spans[4][k].as_str().unwrap().parse::<u64>().unwrap();
+        slow |= ns("endTimeUnixNano") - ns("startTimeUnixNano") >= 40_000_000;
+    }
+    assert!(slow);
+    sink.abort();
 }

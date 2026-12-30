@@ -183,6 +183,30 @@ def streaming(key):
     print("E03 passed")
 
 
+def reconcile(identity):
+    path = BASE + "/reconciliations"
+    queue = request(path + "?filter=unassigned", identity)
+    assert queue["counts"]["unassigned"] > 0
+    item = queue["data"][0]
+    target = path + "/" + item["id"]
+    before = request(BASE + "/balances", identity)
+    change = dict(
+        assignee=ORG,
+        next_action="verify_usage",
+        due_in_minutes=60,
+        reason="local drill",
+        confirm=True,
+    )
+    headers = {"If-Match": '"0"'}
+    saved = request(target, identity, change, headers=headers, method="PATCH")
+    assert saved["version"] == 1
+    request(target, identity, change, expected=412, headers=headers, method="PATCH")
+    assert request(BASE + "/balances", identity) == before
+    mine = request(path + "?filter=mine", identity)
+    assert any(r["id"] == item["id"] and r["version"] == 1 for r in mine["data"])
+    print("Pending ownership verified without changing balances")
+
+
 def replay(key):
     response = request("/v1/chat/completions", key, chat("lost-ack"))
     identifier = str(uuid.UUID(response["id"]))
@@ -279,6 +303,7 @@ def main():
         finally:
             revoke(identity, limited["id"])
         streaming(key)
+        reconcile(identity)
         replay(key)
         tools(key)
         cancel(key)

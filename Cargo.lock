@@ -684,6 +684,7 @@ dependencies = [
  "gateway-llm",
  "gateway-mcp",
  "gateway-runtime",
+ "httpdate",
  "hyper",
  "hyper-util",
  "jsonwebtoken",

@@ -24,6 +24,7 @@ pub(crate) struct Endpoint {
     tls: TlsConnector,
     name: ServerName<'static>,
     token: HeaderValue,
+    pub(crate) health: super::health::Health,
 }
 
 impl Endpoint {
@@ -78,6 +79,7 @@ impl Endpoint {
             tls: TlsConnector::from(Arc::new(tls)),
             name,
             token,
+            health: Default::default(),
         })
     }
 
@@ -111,6 +113,7 @@ impl Endpoint {
         mut socket: http1::SendRequest<Body>,
         path: &'static str,
         data: Value,
+        permit: &super::health::Permit,
     ) -> Result<Incoming> {
         let stream = data["stream"] == true;
         let request = Request::post(path)
@@ -132,6 +135,7 @@ impl Endpoint {
             .send_request(request)
             .await
             .map_err(|_| Error::BadReply)?;
+        permit.observe(response.status().as_u16(), response.headers());
         if response.status() == 429 {
             return Err(Error::Limited);
         }

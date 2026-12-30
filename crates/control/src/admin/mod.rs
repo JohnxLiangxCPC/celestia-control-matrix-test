@@ -1,6 +1,7 @@
 //! Management routes for a single registered project. The caller cannot override
 //! the configured scope through a header, path parameter or JSON body.
 mod lists;
+mod reconciliation;
 mod writes;
 use crate::{
     config::publish::Registry,
@@ -70,6 +71,8 @@ impl IntoResponse for Error {
 
 #[derive(Deserialize, Default)]
 struct Page {
+    filter: Option<String>,
+    after: Option<Uuid>,
     cursor: Option<u32>,
     limit: Option<u16>,
     since: Option<i64>,

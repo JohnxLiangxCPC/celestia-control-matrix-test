@@ -55,6 +55,7 @@ sql < migrations/0006_approvals.sql
 sql < migrations/0006a_management.sql
 sql < migrations/0007_replication.sql
 sql < migrations/0008_delegations.sql
+sql < migrations/0009_reconciliation.sql
 sql < tests/db/budgets.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"
@@ -62,8 +63,9 @@ if [[ ${CELESTIA_REVIEW_ONLY:-0} == 1 ]]; then
     timeout 180s cargo test --locked -p gateway --test review -- --ignored --nocapture
     exit 0
 fi
-cargo test --locked -p gateway-control --test identity --test config --test quota --test admin -- --ignored --nocapture
+cargo test --locked -p gateway-control --test identity --test config --test quota --test admin -- --ignored --nocapture --skip review_pending
 cargo test --locked -p gateway --test models -- --ignored --nocapture
 cargo test --locked -p gateway --test tools -- --ignored --nocapture
 cargo test --locked -p gateway --test tasks -- --ignored --nocapture
 CELESTIA_TEST_SDK="${CELESTIA_TEST_SDK:-0}" cargo test --locked -p gateway --test upstream -- --ignored --nocapture
+cargo test --locked -p gateway-control --test admin review_pending -- --ignored --nocapture

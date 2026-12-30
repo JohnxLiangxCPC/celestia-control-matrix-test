@@ -129,20 +129,22 @@ export function App() {
         <article>
           <div className="row">
             <h1>{name}</h1>
-            <select
-              aria-label="Time range"
-              value={days}
-              onChange={(e) => {
-                period(Number(e.target.value));
-                refresh();
-              }}
-            >
-              {[1, 7, 30, 90].map((d) => (
-                <option key={d} value={d}>
-                  Last {d === 1 ? "24 hours" : d + " days"}
-                </option>
-              ))}
-            </select>
+            {page !== "reconciliation" && (
+              <select
+                aria-label="Time range"
+                value={days}
+                onChange={(e) => {
+                  period(Number(e.target.value));
+                  refresh();
+                }}
+              >
+                {[1, 7, 30, 90].map((d) => (
+                  <option key={d} value={d}>
+                    Last {d === 1 ? "24 hours" : d + " days"}
+                  </option>
+                ))}
+              </select>
+            )}
             <button aria-label="Refresh" onClick={refresh}>
               <RefreshCw size={16} />
             </button>

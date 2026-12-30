@@ -183,3 +183,87 @@ test("auditor can inspect per-attempt token categories", async ({ page }) => {
     await expect(page.getByText(label, { exact: true })).toBeVisible();
   }
 });
+
+for (const role of ["Owner", "Auditor"] as const) {
+  test(role + " pending hold workflow", async ({ page }) => {
+    await login(page, role);
+    let writes = 0;
+    let claimed = false;
+    await page.route("**/reconciliations**", async (route) => {
+      const req = route.request();
+      if (req.method() === "PATCH") {
+        expect(req.headers()["if-match"]).toBe('"0"');
+        expect(req.postDataJSON()).toEqual({
+          confirm: true,
+          reason: "Planned change",
+          due_in_minutes: 60,
+          next_action: "escalate",
+          assignee: id,
+        });
+        writes++;
+        claimed = true;
+        return route.fulfill({
+          json: {
+            id,
+            assignee: id,
+            next_action: "escalate",
+            due_at: "2026-01-01",
+            version: 1,
+          },
+        });
+      }
+      const filter = new URL(req.url()).searchParams.get("filter");
+      const hold = {
+        id,
+        request_id: id,
+        task_id: null,
+        created_at: "2026-01-01",
+        currency: "USD",
+        estimate: "0.05",
+        assignee: claimed ? id : null,
+        due_at: claimed ? "2026-01-01" : null,
+        overdue: claimed,
+        next_action: claimed ? "escalate" : null,
+        version: claimed ? 1 : 0,
+      };
+      return route.fulfill({
+        json: {
+          data: filter === "mine" && !claimed ? [] : [hold],
+          reviewers: role === "Owner" ? [{ id, name: "Reviewer" }] : [],
+          next: null,
+          counts: {
+            all: 1,
+            mine: +claimed,
+            unassigned: +!claimed,
+            overdue: +claimed,
+          },
+        },
+      });
+    });
+    await page.getByRole("link", { name: "Reconciliation" }).click();
+    await expect(page.getByLabel("Time range")).toHaveCount(0);
+    await expect(page.getByText("0.05 USD")).toBeVisible();
+    await page.getByRole("button", { name: "Assigned to me (0)" }).click();
+    await expect(
+      page.getByText("No pending holds match this filter."),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "All pending (1)" }).click();
+    if (role === "Owner") {
+      await page.getByText("Claim", { exact: true }).click();
+      await page.getByLabel("Next action").selectOption("escalate");
+      await page.getByLabel("Due in").selectOption("60");
+      await confirm(page, "Save review");
+      await expect(
+        page.getByText("Review saved. Funds remain on hold."),
+      ).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Overdue (1)" }),
+      ).toBeVisible();
+      expect(writes).toBe(1);
+    } else {
+      await expect(page.getByText("Read only", { exact: true })).toBeVisible();
+      await expect(page.getByText("Claim", { exact: true })).toHaveCount(0);
+      expect(writes).toBe(0);
+    }
+  });
+}

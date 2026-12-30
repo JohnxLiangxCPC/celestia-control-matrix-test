@@ -1727,3 +1727,103 @@ paths:
                 - next_cursor
         default: *id003
       parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/reconciliations:
+    parameters:
+    - &reviewOrg
+      name: org
+      in: path
+      required: true
+      schema: *id001
+    - &reviewProject
+      name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: pendingReviews
+      parameters:
+      - { name: filter, in: query, schema: { enum: [all, mine, unassigned, overdue], default: all } }
+      - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+      - { name: after, in: query, schema: *id001 }
+      responses:
+        '200':
+          description: Pending reservations of all ages, oldest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, counts, next, reviewers]
+                properties:
+                  next: { type: [string, 'null'] }
+                  counts:
+                    type: object
+                    required: [all, mine, unassigned, overdue]
+                    properties:
+                      all: { type: integer }
+                      mine: { type: integer }
+                      unassigned: { type: integer }
+                      overdue: { type: integer }
+                  reviewers:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name]
+                      properties:
+                        id: *id001
+                        name: *id004
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, request_id, task_id, created_at, estimate, currency, assignee, due_at, overdue, next_action, version]
+                      properties:
+                        id: *id001
+                        request_id: *id001
+                        task_id: { type: [string, 'null'] }
+                        created_at: *id004
+                        estimate: *id004
+                        currency: *id004
+                        assignee: { type: [string, 'null'] }
+                        due_at: { type: [string, 'null'] }
+                        overdue: { type: boolean }
+                        next_action: { enum: [verify_usage, contact_provider, escalate, null] }
+                        version: { type: integer }
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/reconciliations/{id}:
+    parameters:
+    - *reviewOrg
+    - *reviewProject
+    - { name: id, in: path, required: true, schema: *id001 }
+    patch:
+      operationId: assignReview
+      parameters:
+      - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [assignee, due_in_minutes, next_action, reason, confirm]
+              properties:
+                assignee: *id001
+                due_in_minutes: { type: integer, minimum: 1, maximum: 43200 }
+                next_action: &reviewAction { enum: [verify_usage, contact_provider, escalate] }
+                reason: { type: string, minLength: 1, maxLength: 256 }
+                confirm: { const: true }
+      responses:
+        '200':
+          description: Assignment and next review deadline with no change to balances
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, assignee, due_at, next_action, version]
+                properties:
+                  id: *id001
+                  assignee: *id001
+                  due_at: *id004
+                  next_action: *reviewAction
+                  version: { type: integer }
+        default: *id003

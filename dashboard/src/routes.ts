@@ -1,5 +1,6 @@
 import {
   LayoutDashboard,
+  ClipboardList,
   Layers,
   Blocks,
   Bot,
@@ -20,6 +21,12 @@ export const routes = {
     ChartNoAxesCombined,
     "Audit",
     "No budget windows or charges in this period.",
+  ],
+  reconciliation: [
+    "Reconciliation",
+    ClipboardList,
+    "Audit",
+    "No pending holds match this filter.",
   ],
   models: ["Model Management", Layers, "Drafts", "No model routes configured."],
   tools: ["MCP tools", Blocks, "Drafts", "No registered tools."],

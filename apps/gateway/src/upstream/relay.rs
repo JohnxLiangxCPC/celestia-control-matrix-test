@@ -1,5 +1,5 @@
 //! A reservation follows a single physical exchange, including after the HTTP handler returns.
-use super::{Endpoint, Error, Result};
+use super::{Endpoint, Error, Result, telemetry::Trace};
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -22,6 +22,8 @@ const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Call {
     pub endpoint: Arc<Endpoint>,
+    pub permit: super::health::Permit,
+    pub trace: Option<Trace>,
     pub ledger: Ledger,
     pub id: Uuid,
     pub payload: Value,
@@ -38,6 +40,7 @@ struct Receipt {
     ledger: Ledger,
     id: Uuid,
     phase: Phase,
+    trace: Option<Trace>,
 }
 impl Drop for Receipt {
     fn drop(&mut self) {
@@ -61,6 +64,10 @@ impl Drop for Receipt {
 }
 impl Receipt {
     async fn post(&mut self, usage: TokenUsage) -> Result<()> {
+        if let Some(t) = &mut self.trace {
+            t.first_output();
+            t.mark("model.receiving");
+        }
         let result = self
             .ledger
             .settle(self.id, Uuid::new_v4(), &usage)
@@ -70,6 +77,9 @@ impl Receipt {
             return Err(Error::Store);
         }
         self.phase = Phase::Posted;
+        if let Some(t) = &mut self.trace {
+            t.finish();
+        }
         Ok(())
     }
 }
@@ -100,6 +110,7 @@ impl Call {
             ledger: self.ledger,
             id: self.id,
             phase: Phase::Held,
+            trace: self.trace,
         };
         let mut data = self.payload;
         let alias = data["model"].clone();
@@ -119,7 +130,8 @@ impl Call {
         let deadline = Instant::now() + endpoint.timeout();
         let socket = timeout_at(deadline, endpoint.open())
             .await
-            .map_err(|_| Error::TimedOut)??;
+            .unwrap_or(Err(Error::TimedOut))
+            .inspect_err(|_| self.permit.offline())?;
         if !receipt
             .ledger
             .dispatch(receipt.id)
@@ -129,9 +141,12 @@ impl Call {
             return Err(Error::Store);
         }
         receipt.phase = Phase::Dispatched;
-        let incoming = timeout_at(deadline, endpoint.send(socket, path, data))
+        let incoming = timeout_at(deadline, endpoint.send(socket, path, data, &self.permit))
             .await
-            .map_err(|_| Error::TimedOut)??;
+            .map_err(|_| {
+                self.permit.offline();
+                Error::TimedOut
+            })??;
         if !stream {
             let bytes = timeout_at(deadline, to_bytes(Body::new(incoming), RESPONSE_LIMIT))
                 .await
@@ -157,7 +172,7 @@ impl Call {
         tokio::spawn(async move {
             let result = tokio::select! {
                 _=tx.closed()=>return,
-                v=timeout_at(deadline,pump(incoming,&alias,&tx,self.responses))=>v,
+                v=timeout_at(deadline,pump(incoming,&alias,&tx,self.responses,&mut receipt.trace))=>v,
             };
             if let Ok(Ok((usage, terminal))) = result
                 && receipt.post(usage).await.is_ok()
@@ -183,6 +198,7 @@ async fn pump(
     alias: &Value,
     tx: &mpsc::Sender<String>,
     responses: bool,
+    trace: &mut Option<Trace>,
 ) -> Result<(TokenUsage, String)> {
     let mut input = Body::new(body).into_data_stream();
     let mut decoder = Decoder::default();
@@ -201,6 +217,13 @@ async fn pump(
                 let Event::Chunk(value) = frame else {
                     return Err(Error::BadReply);
                 };
+                if matches!(
+                    value["type"].as_str(),
+                    Some("response.output_text.delta" | "response.function_call_arguments.delta")
+                ) && let Some(t) = trace
+                {
+                    t.first_output();
+                }
                 let (wire, usage) = native.accept(value, alias).map_err(|_| Error::BadReply)?;
                 if let Some(usage) = usage {
                     return Ok((usage, wire));
@@ -218,6 +241,11 @@ async fn pump(
                     }
                     if !v["usage"].is_null() {
                         usage = Some(tokens(&v["usage"])?);
+                    }
+                    if v["choices"][0]["delta"]["content"].is_string()
+                        && let Some(t) = trace
+                    {
+                        t.first_output();
                     }
                     v["model"] = alias.clone();
                     tx.send(format!("data: {v}\n\n"))

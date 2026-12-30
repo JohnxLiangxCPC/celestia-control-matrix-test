@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import ssl
+import time
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -66,10 +67,17 @@ class Origin(BaseHTTPRequestHandler):
         assert self.headers["Authorization"] == "Bearer " + secret
         assert "X-Tenant" not in self.headers
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert data["model"] == "mock-text"
+        assert data["model"] in ("mock-text", "interrupted")
         calls.append(data)
         if self.path == "/v1/responses":
             assert data["store"] is False and 0 < data["max_output_tokens"] <= 200
+            if data["input"] == "question" and data.get("stream"):
+                time.sleep(0.05)
+            if data["input"] == "throttled":
+                self.send_response(429)
+                self.send_header("Retry-After", "2")
+                self.end_headers()
+                return
             self.send_response(200)
             value = reply()
             if data["input"] == "missing":
@@ -453,4 +461,17 @@ with TemporaryDirectory() as tmp:
             for i in (14, 16):
                 assert calls[i]["tools"][0]["name"] == "lookup"
                 assert calls[i + 1]["input"][-1]["type"] == "function_call_output"
+        before = len(calls)
+        request(dict(basic, input="throttled"), 429, "/responses")
+        assert len(calls) == before + 1
+        request(basic, 200, "/responses")
+        request(basic, 200, "/responses", key=client["second"])
+        assert [c["model"] for c in calls[before:]] == [
+            "mock-text",
+            "interrupted",
+            "mock-text",
+        ]
+        time.sleep(2.1)
+        request(basic, 200, "/responses")
+        assert calls[-1]["model"] == "mock-text"
         server.shutdown()

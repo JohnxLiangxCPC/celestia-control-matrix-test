@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub struct ModelService<C> {
     pub(crate) keys: KeyService<C>,
     pub(crate) installed: Installed,
+    pub(crate) exporter: crate::upstream::telemetry::Exporter,
     pub(crate) upstreams: Option<crate::upstream::Bindings>,
     catalog: Catalog,
     rates: Mutex<HashMap<String, (u64, u32)>>,
@@ -73,6 +74,7 @@ impl<C: Clock + Send + Sync + 'static> ModelService<C> {
             keys,
             installed,
             upstreams: None,
+            exporter: Default::default(),
             catalog,
             rates: Mutex::default(),
             rpm,
@@ -186,6 +188,7 @@ async fn infer<C: Clock + Send + Sync + 'static>(
     payload: serde_json::Value,
     responses: bool,
 ) -> Result<Response, ApiError> {
+    let mut trace = service.exporter.start();
     let alias = payload["model"].as_str().ok_or(FORBIDDEN)?;
     let stream = payload["stream"].as_bool().unwrap_or(false);
     let snapshot = service.current()?;
@@ -203,6 +206,10 @@ async fn infer<C: Clock + Send + Sync + 'static>(
         context = parent;
     }
     service.limit(&context.key_id)?;
+    if let Some(t) = &mut trace {
+        t.identify(&context.trace_id);
+        t.mark("model.authorization");
+    }
     let targets = snapshot
         .revision
         .payload
@@ -210,6 +217,25 @@ async fn infer<C: Clock + Send + Sync + 'static>(
         .get(alias)
         .ok_or(UNAVAILABLE)?;
     let request = Uuid::parse_str(&context.request_id).map_err(|_| UNAVAILABLE)?;
+    let key_id = context.key_id.parse().map_err(|_| UNAVAILABLE)?;
+    let eligible: Vec<_>;
+    let targets = if let Some(bindings) = &service.upstreams {
+        eligible = targets
+            .iter()
+            .filter(|t| {
+                bindings
+                    .resolve(&snapshot.revision.payload, t)
+                    .is_some_and(|e| e.health.ready(key_id))
+            })
+            .cloned()
+            .collect();
+        if eligible.is_empty() {
+            return Err(UNAVAILABLE);
+        }
+        &eligible
+    } else {
+        targets
+    };
     let routes = router::plan(
         targets,
         &service.catalog,
@@ -254,11 +280,22 @@ async fn infer<C: Clock + Send + Sync + 'static>(
         if caps.max_output_tokens < output {
             return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "output_limit"));
         }
+        let permit = if let Some(endpoint) = &endpoint {
+            let Some(permit) = endpoint.health.acquire(key_id) else {
+                continue;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        if let Some(t) = &mut trace {
+            t.mark("model.routing");
+        }
         let attempt = Uuid::new_v4();
         let hold = Hold {
             request,
             attempt,
-            key: Some(context.key_id.parse().map_err(|_| UNAVAILABLE)?),
+            key: Some(key_id),
             task: context
                 .task_id
                 .as_ref()
@@ -284,10 +321,15 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                 Error::Exhausted => ApiError(StatusCode::TOO_MANY_REQUESTS, "budget_exceeded"),
                 _ => UNAVAILABLE,
             })?;
-        if let Some(endpoint) = endpoint {
+        if let (Some(endpoint), Some(permit)) = (endpoint, permit) {
             service.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(t) = &mut trace {
+                t.mark("model.reservation");
+            }
             let call = crate::upstream::Call {
+                trace,
                 endpoint,
+                permit,
                 ledger,
                 id,
                 payload,

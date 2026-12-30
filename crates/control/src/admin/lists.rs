@@ -3,6 +3,9 @@ use Permission::*;
 
 impl Session<'_> {
     pub(super) async fn list(&self, path: &[&str], page: Page) -> Result<Value> {
+        if path == ["reconciliations"] {
+            return self.pending(page).await;
+        }
         let now = jsonwebtoken::get_current_timestamp() as i64;
         let until = page.until.unwrap_or(now + 1);
         let since = page.since.unwrap_or(until.saturating_sub(30 * 86400));

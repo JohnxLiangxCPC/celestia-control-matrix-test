@@ -3,6 +3,7 @@ import { base, read, type Result } from "../api/client";
 import { Grid, Panel, collect, date, type View } from "../components/shared";
 import { Access, Trial } from "./Access";
 import { Revisions } from "./Revisions";
+import { Reconciliation } from "./Reconciliation";
 
 type Usage = Result<"getProjectsProjectUsage">["data"];
 function sum(amounts: string[]) {
@@ -65,6 +66,9 @@ function Costs({ view, items }: { view: View; items: Usage }) {
                 ),
               )}
             </div>
+            {rows.some((r) => r.state === "pending") && (
+              <a href="#reconciliation">Review pending holds →</a>
+            )}
             <h3>Posted charges over time</h3>
             <div
               className="bars"
@@ -199,6 +203,8 @@ export function Content(view: View) {
     params: { path, query: { ...range, cursor } },
   });
   switch (page) {
+    case "reconciliation":
+      return <Reconciliation {...view} />;
     case "access":
       return <Access {...view} />;
     case "trial":
