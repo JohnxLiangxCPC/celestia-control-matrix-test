@@ -19,10 +19,22 @@ def read_rows(path):
     return [json.loads(row) for row in path.read_text().splitlines()]
 
 
-def calculate(folder, smoke=False):
+def calculate(folder, smoke=False, five_hours=False):
     totals = json.loads((folder / "summary.json").read_text())
-    require(totals["full"] is (not smoke), "wrong evidence class")
-    duration, interval = (40, 2) if smoke else (86400, 4)
+    require(not (smoke and five_hours), "ambiguous evidence class")
+    duration = 40 if smoke else 18000 if five_hours else 86400
+    interval = 2 if smoke else 4
+    # Old summaries predate the explicit duration. They can never count as hosted soaks.
+    declared = totals.get("duration_seconds", 86400 if totals["full"] else 40)
+    require(
+        declared == duration and totals["full"] is (duration == 86400),
+        "wrong evidence class",
+    )
+    if five_hours or "duration_seconds" in totals:
+        require(
+            totals["issued"] == totals["revoked"] == math.ceil(duration / 2700),
+            "credential rotation mismatch",
+        )
     events = read_rows(folder / "requests.jsonl")
     samples = read_rows(folder / "resources.jsonl")
     require(
@@ -31,7 +43,8 @@ def calculate(folder, smoke=False):
         "incomplete schedule",
     )
     require(
-        len(samples) == totals["samples"] and len(samples) >= (2 if smoke else 280),
+        len(samples) == totals["samples"]
+        and len(samples) >= (2 if smoke else 59 if five_hours else 280),
         "insufficient process data",
     )
     require(
@@ -48,7 +61,9 @@ def calculate(folder, smoke=False):
             else ("json", "stream", "tool", "task", "denied")[i % 5]
         )
         require(
-            previous <= at < duration and kind == expected,
+            previous <= at < duration
+            and kind == expected
+            and (smoke or abs(at - i * interval) <= 30),
             "out-of-order traffic or wrong mix",
         )
         require(
@@ -129,6 +144,8 @@ def calculate(folder, smoke=False):
     )
     return dict(
         **{k: totals[k] for k in fields},
+        duration_seconds=duration,
+        revoked=totals.get("revoked"),
         main_processes=nodes,
         transaction_ms=latencies,
         sha256={
@@ -141,6 +158,41 @@ def calculate(folder, smoke=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("folder", type=Path)
-    parser.add_argument("--smoke", action="store_true")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--smoke", action="store_true")
+    profile.add_argument("--five-hours", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(calculate(args.folder, args.smoke), sort_keys=True, indent=2))
+    report = calculate(**vars(args))
+    print(json.dumps(report, sort_keys=True, indent=2))
+    if args.five_hours:
+        import os
+
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            # Only aggregate, validated numeric fields leave the ephemeral runner.
+            metrics = {
+                k: report[k]
+                for k in (
+                    "elapsed",
+                    "scheduled",
+                    "posted",
+                    "pending",
+                    "revoked",
+                    "samples",
+                    "restore_seconds",
+                )
+            }
+            print(
+                "::notice title=Hosted stability::"
+                + json.dumps(metrics, separators=(",", ":"))
+            )
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                summary.write("## Five-hour synthetic stability\n\n")
+                for key, value in metrics.items():
+                    summary.write(f"- {key} = {value}\n")
+                summary.write(
+                    "\n| Process | Early RSS KiB | Late RSS KiB | Peak KiB | Average cores |\n|---|---:|---:|---:|---:|\n"
+                )
+                for name, v in sorted(report["main_processes"].items()):
+                    summary.write(
+                        f"| {name} | {v['early_median_kib']} | {v['late_median_kib']} | {v['peak_kib']} | {v['average_cores']} |\n"
+                    )

@@ -1,4 +1,4 @@
-"""Run 24 hours of continuous synthetic traffic, or a short driver check in CI."""
+"""Run a 40-second smoke, five-hour hosted soak or 24-hour pre-launch soak."""
 
 import argparse
 from collections import Counter
@@ -82,10 +82,13 @@ def exercise(kind, key, i):
         open_stream(key).close()
 
 
-def run(smoke):
-    duration = 40 if smoke else 86400
+def run(smoke=False, five_hours=False):
+    if not __debug__ or (smoke and five_hours):
+        raise ValueError("select one profile and enable Python assertions")
+    duration = 40 if smoke else 18000 if five_hours else 86400
     interval = 2 if smoke else 4
-    folder = ROOT / (("smoke-" if smoke else "soak-") + uuid.uuid4().hex)
+    prefix = "smoke" if smoke else "hosted" if five_hours else "soak"
+    folder = ROOT / (prefix + "-" + uuid.uuid4().hex)
     folder.mkdir(mode=0o700)
     print("Evidence", folder.name, flush=True)
     eventually(ready)
@@ -100,6 +103,7 @@ def run(smoke):
     start_utc = int(time.time())
     check_at = rotate_at = start
     grant = None
+    issued = 0
     n = 0
     try:
         with events.open("x", buffering=1) as log:
@@ -110,13 +114,14 @@ def run(smoke):
                     if grant:
                         revoke(identity, grant["id"], port=CONTROL[1])
                     grant = issue(identity, port=CONTROL[0])
+                    issued += 1
                     rotate_at = now + 2700
                 if now >= check_at:
                     values = sample()
                     samples.append(values)
                     with (folder / "resources.jsonl").open("a") as output:
                         output.write(json.dumps([int(now - start), values]) + "\n")
-                    check_at = now + (16 if smoke else 300)
+                    check_at += 16 if smoke else 300
                     if len(samples) % 12 == 1:
                         print("Elapsed", int(now - start), dict(counts), flush=True)
                 kind = "disconnect" if n % 900 == 10 else KINDS[n % len(KINDS)]
@@ -157,7 +162,10 @@ def run(smoke):
     pending = final["pending"] - baseline["pending"]
     spent = Decimal(final["spent"]) - Decimal(baseline["spent"])
     summary = dict(
-        full=not smoke,
+        full=duration == 86400,
+        duration_seconds=duration,
+        issued=issued,
+        revoked=final["revoked"] - baseline["revoked"],
         start_utc=start_utc,
         elapsed=elapsed,
         scheduled=n,
@@ -172,7 +180,8 @@ def run(smoke):
     )
     (folder / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary), flush=True)
-    assert elapsed >= duration and n >= duration // interval - 1
+    assert elapsed >= duration and n == duration // interval
+    assert issued == summary["revoked"]
     assert (
         posted == counts["json"] + counts["stream"]
         and spent == Decimal("0.0036") * posted
@@ -184,5 +193,7 @@ def run(smoke):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--smoke", action="store_true")
-    run(parser.parse_args().smoke)
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--smoke", action="store_true")
+    profile.add_argument("--five-hours", action="store_true")
+    run(**vars(parser.parse_args()))

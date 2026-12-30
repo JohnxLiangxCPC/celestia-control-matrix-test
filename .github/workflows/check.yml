@@ -1,5 +1,13 @@
 name: Workspace
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      five_hours:
+        description: Run five hours of continuous synthetic traffic after recovery drills
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 jobs:
@@ -72,7 +80,7 @@ jobs:
         run: bash deploy/single/run.sh destroy
   replicated:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: ${{ inputs.five_hours && 350 || 25 }}
     env:
       CELESTIA_PRIVATE_PROBES: "1"
       CELESTIA_COMPARISON: "1"
@@ -103,6 +111,12 @@ jobs:
         run: python3 benchmarks/soak_report.py --smoke target/cluster/smoke-* > /dev/null
       - name: Rehearse isolated canary halt and rollback
         run: CELESTIA_CUTOVER=1 python3 tests/e2e/cutover.py
+      - name: Run five continuous hours of mixed traffic
+        if: inputs.five_hours
+        run: python3 -u tests/e2e/soak.py --five-hours
+      - name: Verify five-hour schedule, process continuity and restored ledger
+        if: inputs.five_hours
+        run: python3 benchmarks/soak_report.py --five-hours target/cluster/hosted-*
       - if: always()
         run: bash deploy/single/run.sh destroy
       - if: always()
