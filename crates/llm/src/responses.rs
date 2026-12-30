@@ -1,4 +1,4 @@
-//! Stateless, native OpenAI Responses subset. No implicit storage or remote tool execution.
+//! Native OpenAI Responses subset. No implicit storage or remote tool execution.
 use crate::providers::openai_compatible::MAX_REQUEST_BYTES;
 use gateway_contracts::TokenUsage;
 use serde_json::Value;
@@ -107,7 +107,38 @@ fn function_name(value: &Value) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     })
 }
+pub fn remote(data: &Value) -> Option<&Value> {
+    let tool = &data["tools"][0];
+    (tool["type"] == "mcp").then_some(tool)
+}
+
 fn declaration(data: &Value) -> Result<()> {
+    if let Some(t) = remote(data) {
+        fields(
+            t,
+            &[
+                "type",
+                "server_label",
+                "server_url",
+                "allowed_tools",
+                "require_approval",
+            ],
+        )?;
+        return require(
+            data["tools"].as_array().is_some_and(|a| a.len() == 1)
+                && data["store"] == true
+                && data["stream"] != true
+                && data["background"] != true
+                && data.get("tool_choice").is_none()
+                && data.get("parallel_tool_calls").is_none_or(|p| p == false)
+                && function_name(&t["server_label"])
+                && named(&t["server_url"])
+                && t["allowed_tools"]
+                    .as_array()
+                    .is_some_and(|a| a.len() == 1 && function_name(&a[0]))
+                && t["require_approval"] == "always",
+        );
+    }
     let mut allowed = std::collections::BTreeSet::new();
     if let Some(raw) = data.get("tools") {
         let tools = raw.as_array().ok_or(Invalid)?;
@@ -179,6 +210,35 @@ fn history(items: &[Value]) -> Result<()> {
     require(waiting.is_empty())
 }
 
+pub fn response_id(raw: &str) -> bool {
+    raw.strip_prefix("resp_").is_some_and(|id| {
+        (1..=200).contains(&id.len())
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    })
+}
+
+/// A stored turn accepts new messages and exactly the results requested by its parent.
+pub fn continuation(data: &Value, calls: &[String]) -> Result<()> {
+    let mut waiting: std::collections::BTreeSet<_> = calls.iter().map(String::as_str).collect();
+    if let Some(items) = data["input"].as_array() {
+        for item in items {
+            if item["type"] == "function_call_output" {
+                fields(item, &["type", "id", "call_id", "output", "status"])?;
+                require(
+                    waiting.remove(item["call_id"].as_str().ok_or(Invalid)?)
+                        && item["output"].is_string(),
+                )?;
+            } else {
+                require(waiting.is_empty())?;
+                message(item)?;
+            }
+        }
+    }
+    require(waiting.is_empty())
+}
+
 pub fn validate(bytes: &[u8]) -> Result<Value> {
     require(bytes.len() <= MAX_REQUEST_BYTES)?;
     let mut data: Value = serde_json::from_slice(bytes).map_err(|_| Invalid)?;
@@ -195,6 +255,8 @@ pub fn validate(bytes: &[u8]) -> Result<Value> {
             "parallel_tool_calls",
             "stream",
             "store",
+            "previous_response_id",
+            "background",
             "max_output_tokens",
             "temperature",
             "top_p",
@@ -203,7 +265,7 @@ pub fn validate(bytes: &[u8]) -> Result<Value> {
     require(named(&data["model"]) && data.get("instructions").is_none_or(Value::is_string))?;
     require(
         data.get("stream").is_none_or(Value::is_boolean)
-            && data.get("store").is_none_or(|v| v == false),
+            && data.get("store").is_none_or(Value::is_boolean),
     )?;
     require(data.get("max_output_tokens").is_none_or(|v| {
         v.as_u64()
@@ -215,15 +277,26 @@ pub fn validate(bytes: &[u8]) -> Result<Value> {
                 .is_none_or(|v| v.as_f64().is_some_and(|n| (0.0..=max).contains(&n))),
         )?;
     }
+    require(data.get("background").is_none_or(|v| {
+        v == false || (v == true && data["store"] == true && data["stream"] != true)
+    }))?;
+    let previous = data.get("previous_response_id");
+    if let Some(id) = previous {
+        require(id.as_str().is_some_and(response_id))?;
+    }
     if let Some(items) = data["input"].as_array() {
         require(!items.is_empty() && items.len() <= 256)?;
-        history(items)?;
+        if previous.is_none() {
+            history(items)?;
+        }
     } else {
         require(data["input"].is_string())?;
     }
     declaration(&data)?;
     reasoning_options(&data)?;
-    data["store"] = Value::Bool(false);
+    if data.get("store").is_none() {
+        data["store"] = Value::Bool(false);
+    }
     Ok(data)
 }
 pub fn completion(value: &Value) -> Result<TokenUsage> {
@@ -245,7 +318,9 @@ pub fn completion(value: &Value) -> Result<TokenUsage> {
         require(item["type"] == "message" && item["role"] == "assistant")?;
         message(item)?;
     }
-    let u = &value["usage"];
+    usage(&value["usage"])
+}
+pub fn usage(u: &Value) -> Result<TokenUsage> {
     let input = u["input_tokens"].as_u64().ok_or(Invalid)?;
     let cached = u["input_tokens_details"]
         .get("cached_tokens")
@@ -317,6 +392,15 @@ mod tests {
         }
     }
     #[test]
+    fn continuation_cannot_invent_or_skip_calls() {
+        let calls = vec!["c1".to_owned()];
+        let result = json!({"type":"function_call_output","output":"ok","call_id":"c1"});
+        assert!(continuation(&json!({"input":[result]}), &calls).is_ok());
+        assert!(continuation(&json!({"input":[result,result]}), &calls).is_err());
+        assert!(continuation(&json!({"input":"ignore"}), &calls).is_err());
+        assert!(!response_id("resp_../cancel"));
+    }
+    #[test]
     fn stateless_text_only() {
         let valid = json!({"model":"demo","input":[{"role":"user","content":[{"type":"input_text","text":"question"}]}]});
         assert_eq!(
@@ -324,7 +408,7 @@ mod tests {
             false
         );
         for (k, v) in [
-            ("store", json!(true)),
+            ("store", json!("true")),
             ("background", json!(true)),
             ("input", json!([])),
             (

@@ -1,11 +1,12 @@
 //! A reservation follows a single physical exchange, including after the HTTP handler returns.
-use super::{Endpoint, Error, Result, telemetry::Trace};
+use super::{Endpoint, Error, Result, history::Stored, telemetry::Trace};
 use axum::{
     Json,
     body::{Body, to_bytes},
     response::{IntoResponse, Response},
 };
 use gateway_control::quota::{Ledger, settle::Posting};
+use gateway_llm::providers::responses::Translation;
 use gateway_llm::sse::{Decoder, Event};
 use gateway_runtime::ports::TokenUsage;
 use hyper::body::Incoming;
@@ -18,9 +19,11 @@ use tokio::{
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use uuid::Uuid;
 
-const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+pub(super) const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Call {
+    pub remote: Option<super::remote::Remote>,
+    pub principal: String,
     pub endpoint: Arc<Endpoint>,
     pub permit: super::health::Permit,
     pub trace: Option<Trace>,
@@ -35,6 +38,7 @@ enum Phase {
     Held,
     Dispatched,
     Posted,
+    Deferred,
 }
 struct Receipt {
     ledger: Ledger,
@@ -44,7 +48,7 @@ struct Receipt {
 }
 impl Drop for Receipt {
     fn drop(&mut self) {
-        if matches!(self.phase, Phase::Posted) {
+        if matches!(self.phase, Phase::Posted | Phase::Deferred) {
             return;
         }
         let (ledger, id, held) = (
@@ -115,23 +119,44 @@ impl Call {
         let mut data = self.payload;
         let alias = data["model"].clone();
         let stream = data["stream"] == true;
+        let background = self.responses && data["background"] == true;
+        let store = self.responses && data["store"] == true;
         let endpoint = self.endpoint;
         data["model"] = json!(endpoint.config.model);
-        let path = if self.responses {
+        let mut translation = endpoint.format.map(|f| {
+            Translation::new(
+                f,
+                self.id.simple().to_string(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+            )
+        });
+        let path = if let Some(format) = endpoint.format {
+            let (path, request) = format
+                .request(&data, &endpoint.config.model, self.output)
+                .map_err(|_| Error::Invalid)?;
+            data = request;
+            path
+        } else if self.responses {
             data["max_output_tokens"] = json!(self.output);
-            "/v1/responses"
+            "/v1/responses".into()
         } else {
             data["max_completion_tokens"] = json!(self.output);
             if stream {
                 data["stream_options"] = json!({"include_usage":true});
             }
-            "/v1/chat/completions"
+            "/v1/chat/completions".into()
         };
         let deadline = Instant::now() + endpoint.timeout();
         let socket = timeout_at(deadline, endpoint.open())
             .await
             .unwrap_or(Err(Error::TimedOut))
             .inspect_err(|_| self.permit.offline())?;
+        if let Some(remote) = &self.remote {
+            remote.consume(&receipt.ledger).await?;
+        }
         if !receipt
             .ledger
             .dispatch(receipt.id)
@@ -141,7 +166,7 @@ impl Call {
             return Err(Error::Store);
         }
         receipt.phase = Phase::Dispatched;
-        let incoming = timeout_at(deadline, endpoint.send(socket, path, data, &self.permit))
+        let incoming = timeout_at(deadline, endpoint.send(socket, &path, data, &self.permit))
             .await
             .map_err(|_| {
                 self.permit.offline();
@@ -153,7 +178,31 @@ impl Call {
                 .map_err(|_| Error::TimedOut)?
                 .map_err(|_| Error::BadReply)?;
             let mut value: Value = serde_json::from_slice(&bytes).map_err(|_| Error::BadReply)?;
-            let usage = if self.responses {
+            if let Some(adapter) = &mut translation {
+                value = adapter.full(&value).map_err(|_| Error::BadReply)?;
+            }
+            if background {
+                let reply = super::background::create(
+                    &receipt.ledger,
+                    receipt.id,
+                    &self.principal,
+                    alias.as_str().ok_or(Error::Invalid)?,
+                    &endpoint,
+                    value,
+                )
+                .await?;
+                receipt.phase = Phase::Deferred;
+                if let Some(t) = &mut receipt.trace {
+                    t.deferred();
+                }
+                return Ok(reply);
+            }
+            let mut reference = None;
+            let usage = if let Some(remote) = self.remote {
+                let (usage, stored) = remote.receipt(&endpoint, &value)?;
+                reference = Some(stored);
+                usage
+            } else if self.responses {
                 gateway_llm::responses::completion(&value).map_err(|_| Error::BadReply)?
             } else {
                 if value["object"] != "chat.completion"
@@ -164,19 +213,47 @@ impl Call {
                 }
                 tokens(&value["usage"])?
             };
-            value["model"] = alias;
+            value["model"] = alias.clone();
             receipt.post(usage).await?;
+            if store {
+                match reference {
+                    Some(stored) => stored,
+                    None => Stored::parse(&value)?,
+                }
+                .save(
+                    &receipt.ledger,
+                    receipt.id,
+                    &self.principal,
+                    alias.as_str().ok_or(Error::Invalid)?,
+                    &endpoint,
+                )
+                .await?;
+            }
             return Ok(Json(value).into_response());
         }
         let (tx, rx) = mpsc::channel::<String>(2);
         tokio::spawn(async move {
             let result = tokio::select! {
                 _=tx.closed()=>return,
-                v=timeout_at(deadline,pump(incoming,&alias,&tx,self.responses,&mut receipt.trace))=>v,
+                v=timeout_at(deadline,pump(incoming,&alias,&tx,self.responses,store,&mut receipt.trace,translation))=>v,
             };
-            if let Ok(Ok((usage, terminal))) = result
+            if let Ok(Ok((usage, terminal, stored))) = result
                 && receipt.post(usage).await.is_ok()
             {
+                if let Some(stored) = stored
+                    && stored
+                        .save(
+                            &receipt.ledger,
+                            receipt.id,
+                            &self.principal,
+                            alias.as_str().unwrap_or_default(),
+                            &endpoint,
+                        )
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
                 let _ = tx.send(terminal).await;
             }
         });
@@ -198,8 +275,10 @@ async fn pump(
     alias: &Value,
     tx: &mpsc::Sender<String>,
     responses: bool,
+    store: bool,
     trace: &mut Option<Trace>,
-) -> Result<(TokenUsage, String)> {
+    mut translation: Option<Translation>,
+) -> Result<(TokenUsage, String, Option<Stored>)> {
     let mut input = Body::new(body).into_data_stream();
     let mut decoder = Decoder::default();
     let mut native = gateway_llm::responses::Stream::default();
@@ -212,6 +291,24 @@ async fn pump(
         decoder
             .feed(&bytes, |event| frames.push(event))
             .map_err(|_| Error::BadReply)?;
+        let frames = if let Some(adapter) = &mut translation {
+            let mut converted = Vec::new();
+            for event in frames {
+                let Event::Chunk(chunk) = event else {
+                    return Err(Error::BadReply);
+                };
+                converted.extend(
+                    adapter
+                        .frame(&chunk)
+                        .map_err(|_| Error::BadReply)?
+                        .into_iter()
+                        .map(Event::Chunk),
+                )
+            }
+            converted
+        } else {
+            frames
+        };
         for frame in frames {
             if responses {
                 let Event::Chunk(value) = frame else {
@@ -224,16 +321,29 @@ async fn pump(
                 {
                     t.first_output();
                 }
+                let stored = if store
+                    && matches!(
+                        value["type"].as_str(),
+                        Some("response.completed" | "response.incomplete")
+                    ) {
+                    Some(Stored::parse(&value["response"])?)
+                } else {
+                    None
+                };
                 let (wire, usage) = native.accept(value, alias).map_err(|_| Error::BadReply)?;
                 if let Some(usage) = usage {
-                    return Ok((usage, wire));
+                    return Ok((usage, wire, stored));
                 }
                 tx.send(wire).await.map_err(|_| Error::BadReply)?;
                 continue;
             }
             match frame {
                 Event::Done => {
-                    return Ok((usage.ok_or(Error::BadReply)?, "data: [DONE]\n\n".into()));
+                    return Ok((
+                        usage.ok_or(Error::BadReply)?,
+                        "data: [DONE]\n\n".into(),
+                        None,
+                    ));
                 }
                 Event::Chunk(mut v) => {
                     if !v["choices"].is_array() || !v["error"].is_null() || usage.is_some() {

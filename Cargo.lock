@@ -744,7 +744,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "gateway-contracts",
- "gateway-runtime",
  "serde_json",
  "tokio",
  "tower",

@@ -2,7 +2,7 @@
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -85,7 +85,10 @@ impl<C: Clock + Send + Sync + 'static> ModelService<C> {
     pub fn routes(self: Arc<Self>) -> Router {
         let mut router = Router::new().route("/v1/models", get(models::<C>));
         if self.upstreams.is_some() {
-            router = router.route("/v1/responses", post(responses::<C>));
+            router = router
+                .route("/v1/responses", post(responses::<C>))
+                .route("/v1/responses/{id}", get(get_response::<C>))
+                .route("/v1/responses/{id}/cancel", post(cancel_response::<C>));
         }
         router
             .route("/v1/chat/completions", post(chat::<C>))
@@ -180,6 +183,83 @@ async fn responses<C: Clock + Send + Sync + 'static>(
     infer(service, headers, delegated, body.len(), payload, true).await
 }
 
+async fn get_response<C: Clock + Send + Sync + 'static>(
+    State(service): State<Arc<ModelService<C>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    job(service, headers, id, false).await
+}
+async fn cancel_response<C: Clock + Send + Sync + 'static>(
+    State(service): State<Arc<ModelService<C>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    job(service, headers, id, true).await
+}
+
+async fn job<C: Clock + Send + Sync + 'static>(
+    service: Arc<ModelService<C>>,
+    headers: HeaderMap,
+    id: String,
+    cancel: bool,
+) -> Result<Response, ApiError> {
+    let missing = || ApiError(StatusCode::NOT_FOUND, "response_not_found");
+    if !gateway_llm::responses::response_id(&id) {
+        return Err(missing());
+    }
+    let key = token(&headers)?;
+    let snapshot = service.current()?;
+    let draft = &snapshot.revision.payload;
+    // Verify the key against a current grant before resolving any stored identifier.
+    let mut ctx = None;
+    for alias in draft.routes.keys() {
+        match service.permission(key, alias, &snapshot).await {
+            Ok(c) => {
+                ctx = Some(c);
+                break;
+            }
+            Err(ApiError(StatusCode::FORBIDDEN, _)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let ctx = ctx.ok_or(FORBIDDEN)?;
+    service.limit(&ctx.key_id)?;
+    let key_id = ctx.key_id.parse().map_err(|_| UNAVAILABLE)?;
+    let ledger = Ledger {
+        pool: service.keys.pool.clone(),
+        tenant: Tenant {
+            org: ctx.scope.org_id.parse().map_err(|_| UNAVAILABLE)?,
+            project: ctx.scope.project_id.parse().map_err(|_| UNAVAILABLE)?,
+        },
+    };
+    let handle = crate::upstream::history::lookup(&ledger, &id, &ctx.principal_id, key_id, None)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .ok_or_else(missing)?;
+    service.permission(key, &handle.alias, &snapshot).await?;
+    if handle.remote.is_some() || cancel && handle.status.is_none() {
+        return Err(missing());
+    }
+    let bindings = service.upstreams.as_ref().ok_or(UNAVAILABLE)?;
+    let endpoint = draft
+        .routes
+        .get(&handle.alias)
+        .ok_or_else(missing)?
+        .iter()
+        .filter_map(|t| bindings.resolve(draft, t))
+        .find(|e| handle.matches(e))
+        .ok_or(UNAVAILABLE)?;
+    if let Some(grant) = endpoint.required_alias() {
+        service.permission(key, grant, &snapshot).await?;
+    }
+    Ok(
+        crate::upstream::background::fetch(&endpoint, &ledger, &handle, &id, key_id, cancel)
+            .await
+            .unwrap_or_else(IntoResponse::into_response),
+    )
+}
+
 async fn infer<C: Clock + Send + Sync + 'static>(
     service: Arc<ModelService<C>>,
     headers: HeaderMap,
@@ -218,20 +298,131 @@ async fn infer<C: Clock + Send + Sync + 'static>(
         .ok_or(UNAVAILABLE)?;
     let request = Uuid::parse_str(&context.request_id).map_err(|_| UNAVAILABLE)?;
     let key_id = context.key_id.parse().map_err(|_| UNAVAILABLE)?;
+    let tenant = Tenant {
+        org: context.scope.org_id.parse().map_err(|_| UNAVAILABLE)?,
+        project: context.scope.project_id.parse().map_err(|_| UNAVAILABLE)?,
+    };
+    let ledger = Ledger {
+        pool: service.keys.pool.clone(),
+        tenant,
+    };
+    let task = context
+        .task_id
+        .as_ref()
+        .map(|v| Uuid::parse_str(&v.0))
+        .transpose()
+        .map_err(|_| FORBIDDEN)?;
+    let store = responses && payload["store"] == true;
+    let previous = if let Some(id) = payload["previous_response_id"].as_str() {
+        let handle =
+            crate::upstream::history::lookup(&ledger, id, &context.principal_id, key_id, task)
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .filter(|h| {
+                    h.alias == alias
+                        && h.posted
+                        && matches!(h.status.as_deref(), None | Some("completed" | "incomplete"))
+                })
+                .ok_or(ApiError(StatusCode::NOT_FOUND, "response_not_found"))?;
+        if handle.remote.is_none() {
+            gateway_llm::responses::continuation(&payload, &handle.waiting)
+                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_continuation"))?;
+        }
+        Some(handle)
+    } else {
+        None
+    };
+    let remote = match crate::upstream::remote::Remote::parse(&payload, previous.as_ref()) {
+        Ok(r) => r,
+        Err(e) => return Ok(e.into_response()),
+    };
+    if let Some(r) = &remote
+        && (!r.allowed(&context, &snapshot.revision.payload)
+            || service
+                .keys
+                .authorize(token(&headers)?, "tool", &r.name())
+                .await
+                .is_err())
+    {
+        return Err(FORBIDDEN);
+    }
     let eligible: Vec<_>;
     let targets = if let Some(bindings) = &service.upstreams {
-        eligible = targets
-            .iter()
-            .filter(|t| {
-                bindings
-                    .resolve(&snapshot.revision.payload, t)
-                    .is_some_and(|e| e.health.ready(key_id))
-            })
-            .cloned()
-            .collect();
-        if eligible.is_empty() {
+        let currency = bindings.lowest_hold.get(alias);
+        let cap = payload["max_output_tokens"].as_u64().map(|n| n as u32);
+        let mut choices = Vec::new();
+        let mut compatible = false;
+        let mut forbidden = false;
+        let now = (service.keys.clock.now_ms() / 1000) as i64;
+        for t in targets {
+            let Some(e) = bindings.resolve(&snapshot.revision.payload, t) else {
+                continue;
+            };
+            let (input, max) = e.ceilings();
+            let output = cap.unwrap_or(max);
+            if !e.supports(responses, &payload) || output > max {
+                continue;
+            }
+            compatible = true;
+            if !e.health.ready(key_id)
+                || store && !e.storage()
+                || remote.as_ref().is_some_and(|r| !r.matches(&e))
+                || previous.as_ref().is_some_and(|h| !h.matches(&e))
+            {
+                continue;
+            }
+            if let Some(extra) = e.required_alias()
+                && extra != alias
+            {
+                if task.is_some() {
+                    continue;
+                }
+                match service.permission(token(&headers)?, extra, &snapshot).await {
+                    Ok(_) => (),
+                    Err(ApiError(StatusCode::FORBIDDEN, _)) => {
+                        forbidden = true;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let cost = if let Some(currency) = currency {
+                let Some(quote) = ledger
+                    .active_bound(t, currency, now, input, output)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?
+                else {
+                    continue;
+                };
+                quote
+            } else {
+                gateway_control::quota::Amount::ZERO
+            };
+            choices.push((cost, t));
+        }
+        if choices.is_empty() {
+            if forbidden {
+                return Err(FORBIDDEN);
+            }
+            if !compatible {
+                return Err(ApiError(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unsupported_capability",
+                ));
+            }
             return Err(UNAVAILABLE);
         }
+        // Existing priority and weight still break ties. No request field selects a tier.
+        let best = choices
+            .iter()
+            .map(|(cost, _)| *cost)
+            .min()
+            .ok_or(UNAVAILABLE)?;
+        eligible = choices
+            .into_iter()
+            .filter(|(cost, _)| *cost == best)
+            .map(|(_, t)| t.clone())
+            .collect();
         &eligible
     } else {
         targets
@@ -244,14 +435,6 @@ async fn infer<C: Clock + Send + Sync + 'static>(
         request.as_u128() as u64,
     )
     .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability"))?;
-    let tenant = Tenant {
-        org: context.scope.org_id.parse().map_err(|_| UNAVAILABLE)?,
-        project: context.scope.project_id.parse().map_err(|_| UNAVAILABLE)?,
-    };
-    let ledger = Ledger {
-        pool: service.keys.pool.clone(),
-        tenant,
-    };
     for target in routes {
         let caps = service
             .catalog
@@ -296,12 +479,7 @@ async fn infer<C: Clock + Send + Sync + 'static>(
             request,
             attempt,
             key: Some(key_id),
-            task: context
-                .task_id
-                .as_ref()
-                .map(|v| Uuid::parse_str(&v.0))
-                .transpose()
-                .map_err(|_| FORBIDDEN)?,
+            task,
             rate: target.rate_id.clone(),
             estimate: ledger
                 .upper_bound(
@@ -327,6 +505,8 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                 t.mark("model.reservation");
             }
             let call = crate::upstream::Call {
+                remote,
+                principal: context.principal_id,
                 trace,
                 endpoint,
                 permit,

@@ -21,3 +21,9 @@ INSERT INTO budget_windows(org_id,project_id,rank,subject_id,starts_at,ends_at,c
 INSERT INTO price_versions
  SELECT org_id,project_id,model||'-v2','local',model,'USD','2026-02-01','2026-03-01',
         0.000004,0.000002,0.000016 FROM projects CROSS JOIN (VALUES ('offline'),('interrupted')) AS m(model);
+INSERT INTO price_versions
+ SELECT org_id,project_id,adapter||'-v2',adapter,'test-text','USD','2026-02-01','2026-03-01',
+        0.000004,0.000002,0.000016 FROM projects CROSS JOIN (VALUES ('anthropic'),('gemini')) AS m(adapter);
+INSERT INTO price_versions
+ SELECT org_id,project_id,'discount-v2','local','discount','USD','2026-02-01','2026-03-01',
+        0.000002,0.000001,0.000008 FROM projects;

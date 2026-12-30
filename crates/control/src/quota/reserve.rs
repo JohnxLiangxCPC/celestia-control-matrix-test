@@ -216,3 +216,29 @@ impl Ledger {
         raw.parse().map_err(|_| Error::Invalid)
     }
 }
+
+impl Ledger {
+    /// Quotes compare only prices effective at the same instant in one currency.
+    /// The reservation transaction independently checks the selected price version.
+    pub async fn active_bound(
+        &self,
+        target: &gateway_contracts::registry::Target,
+        currency: &str,
+        now: i64,
+        input: u32,
+        output: u32,
+    ) -> ResultDb<Option<Amount>> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let amount:Option<String>=sqlx::query_scalar(
+            "SELECT (greatest(input_price,cached_price)*$4::bigint+output_price*$5::bigint)::text
+             FROM celestia.price_versions WHERE rate_id=$1 AND provider=$2 AND model=$3
+             AND currency=$6 AND effective_from<=to_timestamp($7::bigint) AND effective_until>to_timestamp($7::bigint)")
+            .bind(&target.rate_id).bind(&target.provider).bind(&target.model)
+            .bind(i64::from(input)).bind(i64::from(output)).bind(currency).bind(now)
+            .fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        amount
+            .map(|s| s.parse().map_err(|_| Error::Invalid))
+            .transpose()
+    }
+}

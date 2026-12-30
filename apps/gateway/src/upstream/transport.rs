@@ -5,6 +5,7 @@ use axum::{
     body::Body,
     http::{HeaderValue, Request, Uri},
 };
+use gateway_llm::providers::responses::Format;
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -20,6 +21,7 @@ use tokio_rustls::{
 
 pub(crate) struct Endpoint {
     pub(super) config: Binding,
+    pub(super) format: Option<Format>,
     uri: Uri,
     tls: TlsConnector,
     name: ServerName<'static>,
@@ -28,6 +30,21 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    pub(crate) fn required_alias(&self) -> Option<&str> {
+        self.config.required_alias.as_deref()
+    }
+    pub(crate) fn supports(&self, responses: bool, payload: &Value) -> bool {
+        self.format.is_none_or(|f| {
+            responses
+                && f.request(payload, &self.config.model, self.config.output_ceiling)
+                    .is_ok()
+        })
+    }
+    pub(crate) fn storage(&self) -> bool {
+        self.config
+            .storage_deployment
+            .is_some_and(|id| !id.is_nil())
+    }
     pub(crate) fn ceilings(&self) -> (u32, u32) {
         (self.config.input_ceiling, self.config.output_ceiling)
     }
@@ -70,11 +87,25 @@ impl Endpoint {
         {
             return Err(Error::Invalid);
         }
-        let mut token =
-            HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| Error::Invalid)?;
+        let format = match config.adapter.as_str() {
+            "openai_compatible" => None,
+            "anthropic" => Some(Format::Anthropic),
+            "gemini" => Some(Format::Gemini),
+            _ => return Err(Error::Invalid),
+        };
+        if format.is_some() && config.storage_deployment.is_some() {
+            return Err(Error::Invalid);
+        }
+        let mut token = if format.is_some() {
+            HeaderValue::from_str(secret)
+        } else {
+            HeaderValue::from_str(&format!("Bearer {secret}"))
+        }
+        .map_err(|_| Error::Invalid)?;
         token.set_sensitive(true);
         Ok(Self {
             config,
+            format,
             uri,
             tls: TlsConnector::from(Arc::new(tls)),
             name,
@@ -111,26 +142,40 @@ impl Endpoint {
     pub async fn send(
         &self,
         mut socket: http1::SendRequest<Body>,
-        path: &'static str,
+        path: &str,
         data: Value,
         permit: &super::health::Permit,
     ) -> Result<Incoming> {
-        let stream = data["stream"] == true;
-        let request = Request::post(path)
-            .header("host", self.uri.authority().ok_or(Error::Invalid)?.as_str())
-            .header("authorization", self.token.clone())
-            .header("content-type", "application/json")
-            .header(
-                "accept",
-                if stream {
-                    "text/event-stream"
-                } else {
-                    "application/json"
-                },
-            )
-            .header("connection", "close")
-            .body(Body::from(data.to_string()))
-            .map_err(|_| Error::Invalid)?;
+        let stream = data["stream"] == true || path.ends_with(":streamGenerateContent?alt=sse");
+        let request = if data.is_null() {
+            Request::get(path)
+        } else {
+            Request::post(path)
+        };
+        let request = match self.format {
+            None => request.header("authorization", self.token.clone()),
+            Some(Format::Anthropic) => request
+                .header("x-api-key", self.token.clone())
+                .header("anthropic-version", "2023-06-01"),
+            Some(Format::Gemini) => request.header("x-goog-api-key", self.token.clone()),
+        }
+        .header("host", self.uri.authority().ok_or(Error::Invalid)?.as_str())
+        .header("content-type", "application/json")
+        .header(
+            "accept",
+            if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .header("connection", "close")
+        .body(if data.is_null() {
+            Body::empty()
+        } else {
+            Body::from(data.to_string())
+        })
+        .map_err(|_| Error::Invalid)?;
         let response = socket
             .send_request(request)
             .await

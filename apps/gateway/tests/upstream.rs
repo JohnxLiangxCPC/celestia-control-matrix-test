@@ -41,9 +41,9 @@ async fn authenticated_provider() {
     let mut draft: Draft =
         serde_json::from_str(include_str!("../../../spec/fixtures/registry/draft.json")).unwrap();
     draft.agents.clear();
-    draft.tools.clear();
+
     draft.policies[0].principal = ORG.into();
-    draft.policies[0].allow = vec!["model:review".into()];
+    draft.policies[0].allow = vec!["model:review".into(), "tool:github__read_pr".into()];
     draft.policies[0].deny.clear();
     draft.routes.get_mut("review").unwrap()[0].rate_id = "text-v2".into();
     let mut secondary = draft.routes["review"][0].clone();
@@ -52,19 +52,52 @@ async fn authenticated_provider() {
     secondary.priority = 2;
     draft.routes.get_mut("review").unwrap().push(secondary);
     draft.nodes = ["direct".into()].into();
+    for name in ["anthropic", "gemini"] {
+        let mut provider = draft.providers["local"].clone();
+        provider.adapter = name.into();
+        draft.providers.insert(name.into(), provider);
+        let mut target = draft.routes["review"][0].clone();
+        target.provider = name.into();
+        target.model = "test-text".into();
+        target.rate_id = format!("{name}-v2");
+        draft.routes.insert(name.into(), vec![target]);
+        draft.policies[0].allow.push(format!("model:{name}"));
+    }
+    let regular = draft.routes["review"][0].clone();
+    let mut discounted = regular.clone();
+    discounted.rate_id = "discount-v2".into();
+    discounted.model = "discount".into();
+    discounted.priority = 3;
+    draft
+        .routes
+        .insert("economy".into(), vec![regular, discounted]);
+    draft.policies[0].allow.push("model:economy".into());
     let node = Node {
         id: "direct".into(),
         scope: draft.scope.clone(),
-        adapters: ["openai_compatible".into()].into(),
-        bindings: Default::default(),
+        adapters: [
+            "openai_compatible".into(),
+            "anthropic".into(),
+            "gemini".into(),
+        ]
+        .into(),
+        bindings: [gateway_mcp::catalog::VERSION.into()].into(),
     };
     let registry = Registry {
         pool: pool.clone(),
         tenant: scope,
         inventory: Inventory {
             nodes: [("direct".into(), node)].into(),
+            backends: ["github".into()].into(),
             secrets: ["vault://test/mock".into()].into(),
             rates: [
+                ("local".into(), "discount".into(), "discount-v2".into()),
+                (
+                    "anthropic".into(),
+                    "test-text".into(),
+                    "anthropic-v2".into(),
+                ),
+                ("gemini".into(), "test-text".into(), "gemini-v2".into()),
                 (
                     "local".into(),
                     "interrupted".into(),
@@ -73,7 +106,6 @@ async fn authenticated_provider() {
                 ("local".into(), "mock-text".into(), "text-v2".into()),
             ]
             .into(),
-            ..Default::default()
         },
     };
     let mut tx = scope.begin(&pool).await.unwrap();
@@ -96,7 +128,13 @@ async fn authenticated_provider() {
         scope.org,
         Issue {
             principal: scope.org,
-            permissions: vec!["model:review".into()],
+            permissions: vec![
+                "model:economy".into(),
+                "model:anthropic".into(),
+                "model:gemini".into(),
+                "model:review".into(),
+                "tool:github__read_pr".into(),
+            ],
             expires_ms: ((FEB + 300) * 1000) as i64,
             idempotency_key: format!("https-{expected}"),
             rotate: None,
@@ -122,6 +160,23 @@ async fn authenticated_provider() {
     )
     .await
     .unwrap();
+    let restricted = KeyService {
+        pool: pool.clone(),
+        clock: Now,
+    }
+    .issue(
+        scope,
+        scope.org,
+        Issue {
+            principal: scope.org,
+            permissions: vec!["model:economy".into()],
+            expires_ms: ((FEB + 300) * 1000) as i64,
+            idempotency_key: format!("limited-{expected}"),
+            rotate: None,
+        },
+    )
+    .await
+    .unwrap();
     let mut child = Command::new("python3")
         .arg("../../tests/e2e/provider.py")
         .env_remove("CELESTIA_TEST_URL")
@@ -137,6 +192,9 @@ async fn authenticated_provider() {
     let mut other_binding = binding.clone();
     other_binding["model"] = json!("interrupted");
     other_binding["rate_id"] = json!("interrupted-v2");
+    let mut binding = binding;
+    binding["storage_deployment"] = json!(scope.org);
+    binding["reviewed_reads"] = json!([{"server_label":"github","server_url":"https://read.invalid/mcp","operation":"read_pr","parameters":{"type":"object","properties":{"number":{"type":"integer"}},"required":["number"],"additionalProperties":false}}]);
     let (send, mut events) = tokio::sync::mpsc::channel::<Value>(128);
     let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = collector.local_addr().unwrap();
@@ -149,6 +207,21 @@ async fn authenticated_provider() {
     );
     let sink = tokio::spawn(async move { axum::serve(collector, handler).await.unwrap() });
     let mut cfg = json!({"org":ORG,"project":ORG,"node":"direct","rpm":100,"otlp_http":address,"bindings":[binding,other_binding]});
+    for name in ["anthropic", "gemini"] {
+        let mut translated = cfg["bindings"][1].clone();
+        translated["provider"] = json!(name);
+        translated["adapter"] = json!(name);
+        translated["model"] = json!("test-text");
+        translated["rate_id"] = json!(format!("{name}-v2"));
+        cfg["bindings"].as_array_mut().unwrap().push(translated);
+    }
+    cfg["lowest_hold"] = json!({"economy":"USD"});
+    cfg["bindings"][0]["required_alias"] = json!("review");
+    let mut discount = cfg["bindings"][1].clone();
+    discount["rate_id"] = json!("discount-v2");
+    discount["model"] = json!("discount");
+    discount["output_ceiling"] = json!(100);
+    cfg["bindings"].as_array_mut().unwrap().push(discount);
     let app = gateway::upstream::router(pool.clone(), Now, &serde_json::to_vec(&cfg).unwrap())
         .await
         .unwrap();
@@ -164,7 +237,7 @@ async fn authenticated_provider() {
     writeln!(
         child.stdin.take().unwrap(),
         "{}",
-        json!({"port":port,"key":issue.plaintext.unwrap(),"second":other.plaintext.unwrap()})
+        json!({"port":port,"key":issue.plaintext.unwrap(),"second":other.plaintext.unwrap(),"limited":restricted.plaintext.unwrap()})
     )
     .unwrap();
     let result = tokio::task::spawn_blocking(move || {
@@ -184,9 +257,9 @@ async fn authenticated_provider() {
 
     let mut tx = scope.begin(&pool).await.unwrap();
     let expected = if std::env::var("CELESTIA_TEST_SDK").as_deref() == Ok("0") {
-        11_i64
+        25_i64
     } else {
-        15_i64
+        29_i64
     };
     let totals:(i64,i64,i64,i64,String)=sqlx::query_as(
         "SELECT count(DISTINCT r.attempt_id),count(DISTINCT r.request_id),
@@ -197,27 +270,31 @@ async fn authenticated_provider() {
     assert_eq!(
         totals,
         (
-            expected + 6,
-            expected + 6,
+            expected + 7,
+            expected + 7,
             expected,
-            6,
-            format!("0.{:012}", 84_000_000 * expected)
+            7,
+            format!("0.{:012}", 84_000_000 * expected - 42_000_000)
         )
     );
     let posted:i64=sqlx::query_scalar(
         "SELECT count(*) FROM celestia.reservations r JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
          JOIN celestia.usage_events u ON (u.org_id,u.project_id,u.reservation_id,u.event_id)=
          (r.org_id,r.project_id,r.reservation_id,l.entry_id)
-         WHERE r.key_id=$1 AND r.rate_id IN ('text-v2','interrupted-v2') AND l.amount=0.000084
+         WHERE r.key_id=$1 AND r.rate_id IN ('text-v2','interrupted-v2','anthropic-v2','gemini-v2') AND l.amount=0.000084
            AND u.input_uncached=8 AND u.input_cached=2 AND u.output=3")
         .bind(issue.id).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(posted, expected);
+    assert_eq!(posted, expected - 1);
+    let cheaper:i64=sqlx::query_scalar("SELECT count(*) FROM celestia.reservations r JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
+        WHERE r.key_id=$1 AND r.rate_id='discount-v2' AND r.estimate=0.00464 AND l.amount=0.000042").bind(issue.id).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(cheaper, 1);
     let switched:i64=sqlx::query_scalar("SELECT count(*) FROM celestia.reservations WHERE key_id=$1 AND rate_id='interrupted-v2' AND state='posted'").bind(issue.id).fetch_one(&mut *tx).await.unwrap();
     assert_eq!(switched, 1);
     tx.commit().await.unwrap();
 
     let mut slow = false;
-    for _ in 0..expected + 1 {
+    let mut deferred = 0;
+    for _ in 0..expected + 2 {
         let sample = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let next = events.recv().await.unwrap();
@@ -242,6 +319,10 @@ async fn authenticated_provider() {
         .await
         .unwrap();
         let spans = sample.as_array().unwrap();
+        if spans.last().unwrap()["name"] == "model.background" {
+            deferred += 1;
+            continue;
+        }
         assert_eq!(
             spans
                 .iter()
@@ -264,6 +345,7 @@ async fn authenticated_provider() {
         let ns = |k: &str| spans[4][k].as_str().unwrap().parse::<u64>().unwrap();
         slow |= ns("endTimeUnixNano") - ns("startTimeUnixNano") >= 40_000_000;
     }
+    assert_eq!(deferred, 2);
     assert!(slow);
     sink.abort();
 }

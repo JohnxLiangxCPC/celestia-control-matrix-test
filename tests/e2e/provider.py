@@ -15,6 +15,8 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 calls = []
+jobs = {}
+operations = []
 usage = {
     "prompt_tokens": 10,
     "prompt_tokens_details": {"cached_tokens": 2},
@@ -63,14 +65,128 @@ class Origin(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        assert self.headers["Authorization"] == "Bearer " + secret
+        assert self.path.startswith("/v1/responses/")
+        response_id = self.path.split("/")[-1]
+        operations.append(("read", response_id))
+        item = jobs[response_id]
+        if item["status"] == "queued":
+            item["status"] = "in_progress"
+        elif item["status"] == "in_progress":
+            item.update(reply(), id=response_id)
+        self.send_response(200)
+        self.send_json(item)
+
+    def translated(self):
+        assert "Authorization" not in self.headers
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        calls.append(data)
+        stream = self.headers["Accept"] == "text/event-stream"
+        if self.path == "/v1/messages":
+            assert (
+                self.headers["x-api-key"] == secret
+                and self.headers["anthropic-version"] == "2023-06-01"
+            )
+            assert data["system"] == "rules" and data["model"] == "test-text"
+            assert [t["role"] for t in data["messages"]] == [
+                "user",
+                "assistant",
+                "user",
+            ]
+            assert data["stream"] == stream and data["max_tokens"] == 80
+            usage = dict(input_tokens=8, cache_read_input_tokens=2, output_tokens=3)
+            value = dict(
+                type="message",
+                role="assistant",
+                content=[dict(type="text", text="abc")],
+                stop_reason="end_turn",
+                usage=usage,
+            )
+            frames = [
+                dict(type="message_start", message=dict(usage=usage, role="assistant")),
+                dict(
+                    type="content_block_start",
+                    index=0,
+                    content_block=dict(type="text", text=""),
+                ),
+                *[
+                    dict(
+                        type="content_block_delta",
+                        index=0,
+                        delta=dict(type="text_delta", text=t),
+                    )
+                    for t in ["a", "bc"]
+                ],
+                dict(type="content_block_stop", index=0),
+                dict(
+                    type="message_delta",
+                    delta=dict(stop_reason="end_turn"),
+                    usage=dict(output_tokens=3),
+                ),
+                dict(type="message_stop"),
+            ]
+        else:
+            assert self.headers["x-goog-api-key"] == secret
+            assert self.path == "/v1beta/models/test-text:" + (
+                "streamGenerateContent?alt=sse" if stream else "generateContent"
+            )
+            assert data["systemInstruction"]["parts"] == [dict(text="rules")]
+            assert [t["role"] for t in data["contents"]] == ["user", "model", "user"]
+            assert data["generationConfig"]["maxOutputTokens"] == 80
+            usage = dict(
+                promptTokenCount=10, cachedContentTokenCount=2, candidatesTokenCount=3
+            )
+
+            def candidate(t):
+                return dict(content=dict(role="model", parts=[dict(text=t)]))
+
+            value = dict(
+                candidates=[dict(candidate("abc"), finishReason="STOP")],
+                usageMetadata=usage,
+            )
+            frames = [
+                dict(candidates=[candidate("a")]),
+                dict(
+                    candidates=[dict(candidate("bc"), finishReason="STOP")],
+                    usageMetadata=usage,
+                ),
+            ]
+        self.send_response(200)
+        if not stream:
+            return self.send_json(value)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for frame in frames:
+            self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
+
     def do_POST(self):
+        if self.path == "/v1/messages" or self.path.startswith("/v1beta/"):
+            return self.translated()
+
         assert self.headers["Authorization"] == "Bearer " + secret
         assert "X-Tenant" not in self.headers
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert data["model"] in ("mock-text", "interrupted")
+        if self.path.endswith("/cancel"):
+            assert not data
+            response_id = self.path.split("/")[-2]
+            operations.append(("cancel", response_id))
+            item = jobs[response_id]
+            item.update(status="cancelled", usage=None)
+            self.send_response(200)
+            self.send_json(item)
+            return
+        assert data["model"] in ("mock-text", "interrupted", "discount")
         calls.append(data)
         if self.path == "/v1/responses":
-            assert data["store"] is False and 0 < data["max_output_tokens"] <= 200
+            assert (
+                data["store"]
+                == (
+                    data["input"] == "stored"
+                    or (data.get("tools") or [{}])[0].get("type") == "mcp"
+                )
+                and 0 < data["max_output_tokens"] <= 200
+            )
             if data["input"] == "question" and data.get("stream"):
                 time.sleep(0.05)
             if data["input"] == "throttled":
@@ -86,7 +202,37 @@ class Origin(BaseHTTPRequestHandler):
                 value["usage"]["input_tokens_details"]["cached_tokens"] = 12
             elif data["input"] == "bad-output":
                 value["usage"]["output_tokens_details"]["reasoning_tokens"] = 4
-            if data.get("tools"):
+            if (data.get("tools") or [{}])[0].get("type") == "mcp":
+                assert data["tools"][0]["require_approval"] == "always"
+                assert data["tools"][0]["server_url"] == "https://read.invalid/mcp"
+                meta = dict(
+                    server_label="github", name="read_pr", arguments='{"number":7}'
+                )
+                if data.get("previous_response_id"):
+                    decision = data["input"][0]
+                    if decision["approve"]:
+                        value["output"].insert(
+                            0,
+                            dict(
+                                meta,
+                                type="mcp_call",
+                                id="mcp_1",
+                                approval_request_id=decision["approval_request_id"],
+                                status="completed",
+                                output="ok",
+                            ),
+                        )
+                else:
+                    value = reply(
+                        [
+                            dict(
+                                meta,
+                                type="mcp_approval_request",
+                                id="mcpr_" + os.urandom(12).hex(),
+                            )
+                        ]
+                    )
+            elif data.get("tools"):
                 inputs = data["input"]
                 if isinstance(inputs, list) and any(
                     i.get("type") == "function_call_output" for i in inputs
@@ -120,6 +266,12 @@ class Origin(BaseHTTPRequestHandler):
                     ),
                 )
                 value["usage"]["output_tokens_details"]["reasoning_tokens"] = 2
+            if data["store"]:
+                value["id"] = "resp_" + os.urandom(16).hex()
+            if data.get("background"):
+                value.update(status="queued", output=[], usage=None)
+            if data["store"]:
+                jobs[value["id"]] = value
             if data.get("stream"):
                 self.stream_response(value, data["input"] == "interrupt")
             else:
@@ -256,7 +408,7 @@ class Origin(BaseHTTPRequestHandler):
 def request(data, status=200, path="/chat/completions", key=None):
     req = Request(
         base + path,
-        json.dumps(data).encode(),
+        json.dumps(data).encode() if data is not None else None,
         headers={
             "Authorization": "Bearer " + (key or client["key"]),
             "Content-Type": "application/json",
@@ -384,7 +536,7 @@ with TemporaryDirectory() as tmp:
         assert len(calls) == 3
         basic = dict(model="review", input="question", max_output_tokens=80)
         request(basic, 401, "/responses", key="unauthorized")
-        request(dict(basic, store=True), 400, "/responses")
+        request(dict(basic, store="true"), 400, "/responses")
         request(dict(basic, max_output_tokens=201), 422, "/responses")
         assert len(calls) == 3
         answered = json.loads(request(basic, 200, "/responses"))
@@ -461,8 +613,27 @@ with TemporaryDirectory() as tmp:
             for i in (14, 16):
                 assert calls[i]["tools"][0]["name"] == "lookup"
                 assert calls[i + 1]["input"][-1]["type"] == "function_call_output"
+        stored = json.loads(
+            request(dict(function, input="stored", store=True), 200, "/responses")
+        )
+        follow = dict(function, input=[results], previous_response_id=stored["id"])
+        before = len(calls)
+        request(follow, 404, "/responses", key=client["second"])
+        request(dict(follow, previous_response_id="resp_missing"), 404, "/responses")
+        request(dict(follow, input="skip"), 400, "/responses")
+        request(dict(follow, input=[dict(results, call_id="bad")]), 400, "/responses")
+        assert len(calls) == before
+        request(follow, 200, "/responses")
+        assert calls[-1]["previous_response_id"] == stored["id"]
+        wire = request(
+            dict(basic, input="stored", store=True, stream=True), 200, "/responses"
+        )
+        ref = json.loads(
+            [s[6:] for s in wire.splitlines() if s.startswith("data: ")][-1]
+        )["response"]["id"]
         before = len(calls)
         request(dict(basic, input="throttled"), 429, "/responses")
+        request(dict(basic, previous_response_id=ref), 503, "/responses")
         assert len(calls) == before + 1
         request(basic, 200, "/responses")
         request(basic, 200, "/responses", key=client["second"])
@@ -472,6 +643,122 @@ with TemporaryDirectory() as tmp:
             "mock-text",
         ]
         time.sleep(2.1)
-        request(basic, 200, "/responses")
+        request(dict(basic, previous_response_id=ref), 200, "/responses")
         assert calls[-1]["model"] == "mock-text"
+        request(dict(basic, background=True), 400, "/responses")
+        bg = dict(basic, store=True, input="stored", background=True)
+        request(dict(bg, stream=True), 400, "/responses")
+        queued = json.loads(request(bg, 200, "/responses"))
+        assert queued["status"] == "queued"
+        path = "/responses/" + queued["id"]
+        request(None, 404, path, client["second"])
+        request({}, 404, path + "/cancel", client["second"])
+        request(dict(basic, previous_response_id=queued["id"]), 404, "/responses")
+        assert not operations
+        for expected in ["in_progress", "completed", "completed"]:
+            assert json.loads(request(None, 200, path))["status"] == expected
+        assert json.loads(request({}, 200, path + "/cancel"))["status"] == "completed"
+        aborted = json.loads(request(bg, 200, "/responses"))
+        path = "/responses/" + aborted["id"]
+        for _ in range(2):
+            assert (
+                json.loads(request({}, 200, path + "/cancel"))["status"] == "cancelled"
+            )
+        assert operations.count(("cancel", aborted["id"])) == 1
+        assert ("cancel", queued["id"]) not in operations
+        request(dict(basic, previous_response_id=aborted["id"]), 404, "/responses")
+        request(None, 404, "/responses/resp_unknown")
+        remote = dict(
+            type="mcp",
+            server_label="github",
+            server_url="https://read.invalid/mcp",
+            allowed_tools=["read_pr"],
+            require_approval="always",
+        )
+        prompt = dict(basic, tools=[remote], store=True, input="stored")
+        before = len(calls)
+        request(prompt, 403, "/responses", client["second"])
+        request(
+            dict(prompt, tools=[dict(remote, server_url="https://other.invalid/mcp")]),
+            503,
+            "/responses",
+        )
+        request(
+            dict(prompt, tools=[dict(remote, allowed_tools=["merge_pr"])]),
+            403,
+            "/responses",
+        )
+        for unsafe in [
+            dict(require_approval="never"),
+            dict(headers={"Authorization": "bad"}),
+            dict(allowed_tools=[]),
+        ]:
+            request(dict(prompt, tools=[dict(remote, **unsafe)]), 400, "/responses")
+        assert len(calls) == before
+        for approved in (False, True):
+            proposal = json.loads(request(prompt, 200, "/responses"))
+            assert proposal["output"][0]["type"] == "mcp_approval_request"
+            approval = dict(
+                type="mcp_approval_response",
+                approval_request_id=proposal["output"][0]["id"],
+                approve=approved,
+            )
+            decision = dict(
+                prompt, previous_response_id=proposal["id"], input=[approval]
+            )
+            request(
+                dict(decision, input=[dict(approval, approval_request_id="fake")]),
+                422,
+                "/responses",
+            )
+            request(dict(basic, previous_response_id=proposal["id"]), 422, "/responses")
+            response = json.loads(request(decision, 200, "/responses"))
+            assert (response["output"][0]["type"] == "mcp_call") == approved
+            request(decision, 409, "/responses")
+        assert len(calls) == before + 4
+        for alias in ["anthropic", "gemini"]:
+            turn = dict(
+                basic,
+                model=alias,
+                instructions="rules",
+                input=[
+                    dict(role="user", content="q"),
+                    dict(role="assistant", content="r"),
+                    dict(role="user", content="next"),
+                ],
+            )
+            before = len(calls)
+            request(dict(turn, tools=tools), 422, "/responses")
+            request(dict(turn, reasoning={"effort": "high"}), 422, "/responses")
+            request(
+                dict(turn, input=[dict(role="developer", content="test")]),
+                422,
+                "/responses",
+            )
+            assert len(calls) == before
+            answer = json.loads(request(turn, 200, "/responses"))
+            assert (
+                answer["model"] == alias
+                and answer["output"][0]["content"][0]["text"] == "abc"
+            )
+            wire = request(dict(turn, stream=True), 200, "/responses")
+            frames = [
+                json.loads(l[6:]) for l in wire.splitlines() if l.startswith("data: ")
+            ]
+            assert [e["sequence_number"] for e in frames] == list(range(len(frames)))
+            assert [
+                e["delta"] for e in frames if e["type"] == "response.output_text.delta"
+            ] == ["a", "bc"]
+            assert frames[-1]["type"] == "response.completed"
+            assert frames[-1]["response"]["usage"] == answer["usage"]
+        priced = dict(basic, model="economy")
+        request(priced, 200, "/responses")
+        assert calls[-1]["model"] == "discount"
+        large = dict(priced, max_output_tokens=150)
+        request(large, 200, "/responses")
+        assert calls[-1]["model"] == "mock-text"
+        before = len(calls)
+        request(large, 403, "/responses", client["limited"])
+        request(dict(priced, tier="premium"), 400, "/responses", client["limited"])
+        assert len(calls) == before
         server.shutdown()

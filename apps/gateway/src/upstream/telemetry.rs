@@ -73,6 +73,10 @@ impl Trace {
             self.mark("model.first_output")
         }
     }
+    pub fn deferred(&mut self) {
+        self.mark("model.background");
+        self.complete = true;
+    }
     pub fn finish(&mut self) {
         self.mark("model.settlement");
         self.complete = true;

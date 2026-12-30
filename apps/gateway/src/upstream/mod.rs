@@ -1,6 +1,9 @@
 //! Explicit operator-configured upstream mode. Synthetic profiles never load these bindings.
+pub(crate) mod background;
 mod health;
+pub(crate) mod history;
 mod relay;
+pub(crate) mod remote;
 pub(crate) mod telemetry;
 mod transport;
 use crate::{bootstrap::ModelService, single::WallClock};
@@ -28,6 +31,8 @@ pub(crate) use relay::Call;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
+    #[serde(default = "native")]
+    adapter: String,
     provider: String,
     model: String,
     rate_id: String,
@@ -38,6 +43,10 @@ struct Binding {
     input_ceiling: u32,
     output_ceiling: u32,
     timeout_secs: u64,
+    storage_deployment: Option<Uuid>,
+    required_alias: Option<String>,
+    #[serde(default)]
+    reviewed_reads: Vec<remote::Read>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +56,8 @@ struct Settings {
     node: String,
     rpm: u32,
     otlp_http: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    lowest_hold: BTreeMap<String, String>,
     bindings: Vec<Binding>,
 }
 
@@ -58,11 +69,16 @@ pub(crate) enum Error {
     Limited,
     TimedOut,
     Store,
+    Consumed,
+}
+fn native() -> String {
+    "openai_compatible".into()
 }
 type Result<T> = std::result::Result<T, Error>;
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (status, code) = match self {
+            Self::Consumed => (StatusCode::CONFLICT, "approval_consumed"),
             Self::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability"),
             Self::Offline => (StatusCode::SERVICE_UNAVAILABLE, "no_safe_route"),
             Self::Limited => (StatusCode::TOO_MANY_REQUESTS, "upstream_rate_limit"),
@@ -78,13 +94,16 @@ impl IntoResponse for Error {
     }
 }
 #[derive(Default)]
-pub(crate) struct Bindings(BTreeMap<(String, String), Arc<Endpoint>>);
+pub(crate) struct Bindings {
+    endpoints: BTreeMap<(String, String), Arc<Endpoint>>,
+    pub lowest_hold: BTreeMap<String, String>,
+}
 impl Bindings {
     pub fn resolve(&self, draft: &Draft, t: &Target) -> Option<Arc<Endpoint>> {
-        let e = self.0.get(&(t.provider.clone(), t.model.clone()))?;
+        let e = self.endpoints.get(&(t.provider.clone(), t.model.clone()))?;
         let p = draft.providers.get(&t.provider)?;
         (e.config.secret_ref == p.secret_ref
-            && p.adapter == "openai_compatible"
+            && p.adapter == e.config.adapter
             && e.config.rate_id == t.rate_id)
             .then(|| e.clone())
     }
@@ -146,21 +165,33 @@ pub async fn router<C: Clock + Send + Sync + 'static>(
         org: cfg.org,
         project: cfg.project,
     };
+    let tools = remote::registered(&cfg.bindings)?;
     let node = Node {
         id: cfg.node.clone(),
         scope: gateway_runtime::ports::Scope {
             org_id: cfg.org.to_string(),
             project_id: cfg.project.to_string(),
         },
-        adapters: ["openai_compatible".into()].into(),
-        bindings: Default::default(),
+        adapters: cfg.bindings.iter().map(|b| b.adapter.clone()).collect(),
+        bindings: tools.iter().map(|t| t.version.clone()).collect(),
     };
     let mut inventory = Inventory {
         nodes: [(cfg.node, node.clone())].into(),
+        backends: tools.into_iter().map(|t| t.backend).collect(),
         ..Default::default()
     };
     let mut catalog = BTreeMap::new();
-    let mut bindings = Bindings::default();
+    if cfg
+        .lowest_hold
+        .values()
+        .any(|c| c.len() != 3 || !c.bytes().all(|b| b.is_ascii_uppercase()))
+    {
+        return Err("invalid routing currency");
+    }
+    let mut bindings = Bindings {
+        lowest_hold: cfg.lowest_hold,
+        ..Default::default()
+    };
     for b in cfg.bindings {
         let key = (b.provider.clone(), b.model.clone());
         inventory.secrets.insert(b.secret_ref.clone());
@@ -179,7 +210,7 @@ pub async fn router<C: Clock + Send + Sync + 'static>(
                 timeout_ms: endpoint.config.timeout_secs * 1000,
             },
         );
-        if bindings.0.insert(key, Arc::new(endpoint)).is_some() {
+        if bindings.endpoints.insert(key, Arc::new(endpoint)).is_some() {
             return Err("duplicate binding");
         }
     }
