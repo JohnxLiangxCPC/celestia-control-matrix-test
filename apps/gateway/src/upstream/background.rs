@@ -8,8 +8,9 @@ use axum::{
     body::{Body, to_bytes},
     response::{IntoResponse, Response},
 };
-use gateway_control::quota::{Ledger, settle::Posting};
+use gateway_control::quota::{Error as LedgerError, Ledger};
 use gateway_llm::responses;
+use gateway_runtime::ports::TokenUsage;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
@@ -44,66 +45,48 @@ pub(super) async fn create(
     value: Value,
 ) -> Result<Response> {
     let state = status(&value)?;
+    let usage = validated_usage(state, &value)?;
     let mut stored = Stored::parse(&value)?;
-    stored.status = Some(state.to_owned());
+    // Publish an immediately terminal result only in the same transaction as
+    // its accounting. A crash leaves a recoverable queued handle.
+    let terminal = !matches!(state, "queued" | "in_progress");
+    stored.status = Some(if terminal { "queued" } else { state }.to_owned());
+    let waiting = terminal.then(|| std::mem::take(&mut stored.waiting));
     stored
         .save(ledger, reservation, principal, alias, endpoint)
         .await?;
-    observe(ledger, reservation, &value).await?;
+    if let Some(calls) = waiting {
+        ledger
+            .observe_background(reservation, state, &calls, usage.as_ref())
+            .await
+            .map_err(observation_error)?;
+    }
     Ok(reply(value, alias))
 }
 
-async fn observe(ledger: &Ledger, reservation: Uuid, value: &Value) -> Result<()> {
-    let state = status(value)?;
-    let usage = match state {
+fn observation_error(error: LedgerError) -> Error {
+    match error {
+        LedgerError::Conflict | LedgerError::Invalid => Error::BadReply,
+        _ => Error::Store,
+    }
+}
+
+fn validated_usage(state: &str, value: &Value) -> Result<Option<TokenUsage>> {
+    match state {
         "queued" | "in_progress" => {
             if !value["error"].is_null() || !value["output"].is_array() {
                 return Err(Error::BadReply);
             }
-            None
+            Ok(None)
         }
-        "completed" | "incomplete" => {
-            Some(responses::completion(value).map_err(|_| Error::BadReply)?)
-        }
-        _ if value["usage"].is_null() => {
-            ledger
-                .uncertain(reservation)
-                .await
-                .map_err(|_| Error::Store)?;
-            None
-        }
-        _ => Some(responses::usage(&value["usage"]).map_err(|_| Error::BadReply)?),
-    };
-    if let Some(usage) = usage {
-        // A stable event ID makes concurrent polls and recovery idempotent.
-        let outcome = ledger
-            .settle(reservation, reservation, &usage)
-            .await
-            .map_err(|_| Error::Store)?;
-        if outcome == Posting::Quarantined {
-            return Err(Error::BadReply);
-        }
+        "completed" | "incomplete" => responses::completion(value)
+            .map(Some)
+            .map_err(|_| Error::BadReply),
+        _ if value["usage"].is_null() => Ok(None),
+        _ => responses::usage(&value["usage"])
+            .map(Some)
+            .map_err(|_| Error::BadReply),
     }
-    let mut tx = ledger
-        .tenant
-        .begin(&ledger.pool)
-        .await
-        .map_err(|_| Error::Store)?;
-    let updated = sqlx::query(
-        "UPDATE celestia.response_handles SET job_status=$2,waiting=$3
-        WHERE reservation_id=$1 AND (job_status=$2 OR job_status='queued'
-          OR (job_status='in_progress' AND $2 <> 'queued'))",
-    )
-    .bind(reservation)
-    .bind(state)
-    .bind(Stored::parse(value)?.waiting)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| Error::Store)?;
-    if updated.rows_affected() != 1 {
-        return Err(Error::BadReply);
-    }
-    tx.commit().await.map_err(|_| Error::Store)
 }
 
 async fn claim_cancel(ledger: &Ledger, reservation: Uuid) -> Result<bool> {
@@ -128,19 +111,23 @@ pub(crate) async fn fetch(
     cancel: bool,
 ) -> Result<Response> {
     let permit = endpoint.health.acquire(key).ok_or(Error::Offline)?;
-    let bytes = timeout(endpoint.timeout(), async {
-        let socket = endpoint.open().await.inspect_err(|_| permit.offline())?;
+    let (bytes, socket) = timeout(endpoint.timeout(), async {
+        let mut socket = endpoint.open().await.inspect_err(|_| permit.offline())?;
         let mut path = format!("/v1/responses/{id}");
-        let data = if cancel && claim_cancel(ledger, handle.reservation).await? {
+        let data = if cancel
+            && matches!(handle.status.as_deref(), Some("queued" | "in_progress"))
+            && claim_cancel(ledger, handle.reservation).await?
+        {
             path.push_str("/cancel");
             json!({})
         } else {
             Value::Null
         };
-        let body = endpoint.send(socket, &path, data, &permit).await?;
-        to_bytes(Body::new(body), super::relay::RESPONSE_LIMIT)
+        let body = endpoint.send(&mut socket, &path, data, &permit).await?;
+        let bytes = to_bytes(Body::new(body), super::relay::RESPONSE_LIMIT)
             .await
-            .map_err(|_| Error::BadReply)
+            .map_err(|_| Error::BadReply)?;
+        Ok::<_, Error>((bytes, socket))
     })
     .await
     .map_err(|_| Error::TimedOut)??;
@@ -149,9 +136,18 @@ pub(crate) async fn fetch(
         return Err(Error::BadReply);
     }
     if handle.status.is_some() {
-        observe(ledger, handle.reservation, &value).await?;
+        let state = status(&value)?;
+        let usage = validated_usage(state, &value)?;
+        let calls = Stored::parse(&value)?.waiting;
+        if !handle.accounted(state, &calls, usage.as_ref()) {
+            ledger
+                .observe_background(handle.reservation, state, &calls, usage.as_ref())
+                .await
+                .map_err(observation_error)?;
+        }
     } else {
         responses::completion(&value).map_err(|_| Error::BadReply)?;
     }
+    endpoint.recycle(socket);
     Ok(reply(value, &handle.alias))
 }

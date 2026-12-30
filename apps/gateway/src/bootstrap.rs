@@ -8,8 +8,11 @@ use axum::{
     routing::{get, post},
 };
 use gateway_control::{
-    identity::keys::{Failure, KeyService},
-    quota::{Error, Ledger, reserve::Hold},
+    identity::keys::{Failure, KeyService, VerifiedKey},
+    quota::{
+        Error, Ledger,
+        reserve::{Hold, QuoteRequest},
+    },
     store::Tenant,
 };
 use gateway_llm::{
@@ -100,21 +103,23 @@ impl<C: Clock + Send + Sync + 'static> ModelService<C> {
             .read(self.keys.clock.now_ms() / 1000)
             .ok_or(UNAVAILABLE)
     }
-    async fn permission(
-        &self,
-        key: &str,
-        alias: &str,
-        env: &Envelope,
-    ) -> Result<ExecutionContext, ApiError> {
-        let context = self
-            .keys
-            .authorize(key, "model", alias)
+    async fn verify(&self, headers: &HeaderMap) -> Result<VerifiedKey, ApiError> {
+        self.keys
+            .verify(token(headers)?)
             .await
             .map_err(|e| match e {
                 Failure::Unauthorized => UNAUTHORIZED,
-                Failure::Forbidden => FORBIDDEN,
                 _ => UNAVAILABLE,
-            })?;
+            })
+    }
+
+    fn permission<'a>(
+        &self,
+        key: &'a VerifiedKey,
+        alias: &str,
+        env: &Envelope,
+    ) -> Result<&'a ExecutionContext, ApiError> {
+        let context = key.authorize("model", alias).map_err(|_| FORBIDDEN)?;
         let draft = &env.revision.payload;
         if context.scope != draft.scope {
             return Err(ApiError(StatusCode::NOT_FOUND, "not_found"));
@@ -146,11 +151,11 @@ async fn models<C: Clock + Send + Sync + 'static>(
     State(service): State<Arc<ModelService<C>>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let key = token(&headers)?;
+    let key = service.verify(&headers).await?;
     let snapshot = service.current()?;
     let mut visible = vec![];
     for alias in snapshot.revision.payload.routes.keys() {
-        match service.permission(key, alias, &snapshot).await {
+        match service.permission(&key, alias, &snapshot) {
             Ok(_) => visible.push(json!({"object":"model","id":alias})),
             Err(ApiError(StatusCode::FORBIDDEN, _)) => (),
             Err(e) => return Err(e),
@@ -208,13 +213,13 @@ async fn job<C: Clock + Send + Sync + 'static>(
     if !gateway_llm::responses::response_id(&id) {
         return Err(missing());
     }
-    let key = token(&headers)?;
+    let key = service.verify(&headers).await?;
     let snapshot = service.current()?;
     let draft = &snapshot.revision.payload;
     // Verify the key against a current grant before resolving any stored identifier.
     let mut ctx = None;
     for alias in draft.routes.keys() {
-        match service.permission(key, alias, &snapshot).await {
+        match service.permission(&key, alias, &snapshot) {
             Ok(c) => {
                 ctx = Some(c);
                 break;
@@ -237,7 +242,7 @@ async fn job<C: Clock + Send + Sync + 'static>(
         .await
         .map_err(|_| UNAVAILABLE)?
         .ok_or_else(missing)?;
-    service.permission(key, &handle.alias, &snapshot).await?;
+    service.permission(&key, &handle.alias, &snapshot)?;
     if handle.remote.is_some() || cancel && handle.status.is_none() {
         return Err(missing());
     }
@@ -251,7 +256,7 @@ async fn job<C: Clock + Send + Sync + 'static>(
         .find(|e| handle.matches(e))
         .ok_or(UNAVAILABLE)?;
     if let Some(grant) = endpoint.required_alias() {
-        service.permission(key, grant, &snapshot).await?;
+        service.permission(&key, grant, &snapshot)?;
     }
     Ok(
         crate::upstream::background::fetch(&endpoint, &ledger, &handle, &id, key_id, cancel)
@@ -272,9 +277,8 @@ async fn infer<C: Clock + Send + Sync + 'static>(
     let alias = payload["model"].as_str().ok_or(FORBIDDEN)?;
     let stream = payload["stream"].as_bool().unwrap_or(false);
     let snapshot = service.current()?;
-    let mut context = service
-        .permission(token(&headers)?, alias, &snapshot)
-        .await?;
+    let key = service.verify(&headers).await?;
+    let mut context = service.permission(&key, alias, &snapshot)?.clone();
     // Only the gateway can attach a verified delegation extension.
     if let Some(axum::Extension(parent)) = delegated {
         if parent.scope != context.scope
@@ -346,25 +350,18 @@ async fn infer<C: Clock + Send + Sync + 'static>(
     };
     if let Some(r) = &remote
         && (!r.allowed(&context, &snapshot.revision.payload)
-            || service
-                .keys
-                .authorize(token(&headers)?, "tool", &r.name())
-                .await
-                .is_err())
+            || key.authorize("tool", &r.name()).is_err())
     {
         return Err(FORBIDDEN);
     }
     let hosted = crate::upstream::hosted::Tool::parse(&payload);
     if let Some(tool) = &hosted
         && (!tool.allowed(&context, &snapshot.revision.payload)
-            || service
-                .keys
-                .authorize(token(&headers)?, "tool", &tool.name())
-                .await
-                .is_err())
+            || key.authorize("tool", &tool.name()).is_err())
     {
         return Err(FORBIDDEN);
     }
+    let mut estimates = HashMap::new();
     let eligible: Vec<_>;
     let targets = if let Some(bindings) = &service.upstreams {
         let currency = bindings.lowest_hold.get(alias);
@@ -396,7 +393,7 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                 if task.is_some() {
                     continue;
                 }
-                match service.permission(token(&headers)?, extra, &snapshot).await {
+                match service.permission(&key, extra, &snapshot) {
                     Ok(_) => (),
                     Err(ApiError(StatusCode::FORBIDDEN, _)) => {
                         forbidden = true;
@@ -405,35 +402,24 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                     Err(e) => return Err(e),
                 }
             }
-            let fee = if let Some(tool) = &hosted {
-                if !tool.matches(&e) {
-                    continue;
-                }
-                let Some(amount) = ledger
-                    .tool_price(&t.rate_id, &tool.kind)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                else {
-                    continue;
-                };
-                amount
-            } else {
-                gateway_control::quota::Amount::ZERO
-            };
-            let cost = if let Some(currency) = currency {
-                let Some(quote) = ledger
-                    .active_bound(t, currency, now, input, output)
-                    .await
-                    .map_err(|_| UNAVAILABLE)?
-                else {
-                    continue;
-                };
-                quote.checked_add(fee).ok_or(UNAVAILABLE)?
-            } else {
-                gateway_control::quota::Amount::ZERO
-            };
-            choices.push((cost, t));
+            if hosted.as_ref().is_some_and(|tool| !tool.matches(&e)) {
+                continue;
+            }
+            choices.push(QuoteRequest {
+                target: t,
+                input,
+                output,
+            });
         }
+        let choices = ledger
+            .quote_routes(
+                &choices,
+                currency.map(String::as_str),
+                now,
+                hosted.as_ref().map(|t| t.kind.as_str()),
+            )
+            .await
+            .map_err(|_| UNAVAILABLE)?;
         if choices.is_empty() {
             if forbidden {
                 return Err(FORBIDDEN);
@@ -447,15 +433,14 @@ async fn infer<C: Clock + Send + Sync + 'static>(
             return Err(UNAVAILABLE);
         }
         // Existing priority and weight still break ties. No request field selects a tier.
-        let best = choices
-            .iter()
-            .map(|(cost, _)| *cost)
-            .min()
-            .ok_or(UNAVAILABLE)?;
+        let best = currency.and_then(|_| choices.iter().map(|(_, cost)| *cost).min());
         eligible = choices
             .into_iter()
-            .filter(|(cost, _)| *cost == best)
-            .map(|(_, t)| t.clone())
+            .filter(|(_, cost)| best.is_none_or(|price| *cost == price))
+            .map(|(target, cost)| {
+                estimates.insert(target.rate_id.as_str(), cost);
+                target.clone()
+            })
             .collect();
         &eligible
     } else {
@@ -509,22 +494,12 @@ async fn infer<C: Clock + Send + Sync + 'static>(
             t.mark("model.routing");
         }
         let attempt = Uuid::new_v4();
-        let fee = if let Some(tool) = &hosted {
-            ledger
-                .tool_price(&target.rate_id, &tool.kind)
-                .await
-                .map_err(|_| UNAVAILABLE)?
-                .ok_or(UNAVAILABLE)?
+        // The selected estimate lives only for this request. reserve() rechecks the
+        // rate window and atomically applies the budget limits before dispatch.
+        let estimate = if endpoint.is_some() {
+            *estimates.get(target.rate_id.as_str()).ok_or(UNAVAILABLE)?
         } else {
-            gateway_control::quota::Amount::ZERO
-        };
-        let hold = Hold {
-            request,
-            attempt,
-            key: Some(key_id),
-            task,
-            rate: target.rate_id.clone(),
-            estimate: ledger
+            ledger
                 .upper_bound(
                     &target.rate_id,
                     &target.provider,
@@ -534,8 +509,14 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                 )
                 .await
                 .map_err(|_| UNAVAILABLE)?
-                .checked_add(fee)
-                .ok_or(UNAVAILABLE)?,
+        };
+        let hold = Hold {
+            request,
+            attempt,
+            key: Some(key_id),
+            task,
+            rate: target.rate_id.clone(),
+            estimate,
         };
         let id = ledger
             .reserve(&hold, (service.keys.clock.now_ms() / 1000) as i64)

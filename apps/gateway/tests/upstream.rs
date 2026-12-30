@@ -241,6 +241,13 @@ async fn authenticated_provider() {
     let app = gateway::upstream::router(pool.clone(), Now, &serde_json::to_vec(&cfg).unwrap())
         .await
         .unwrap();
+    cfg["bindings"][0]["max_idle_connections"] = json!(17);
+    assert!(
+        gateway::upstream::router(pool.clone(), Now, &serde_json::to_vec(&cfg).unwrap())
+            .await
+            .is_err()
+    );
+    cfg["bindings"][0]["max_idle_connections"] = json!(0);
     cfg["bindings"][0]["origin"] = json!("http://127.0.0.1");
     assert!(
         gateway::upstream::router(pool.clone(), Now, &serde_json::to_vec(&cfg).unwrap())
@@ -294,13 +301,43 @@ async fn authenticated_provider() {
     assert_eq!(
         totals,
         (
-            expected + 7,
-            expected + 7,
+            expected + 8,
+            expected + 8,
             expected,
-            7,
+            8,
             format!("0.{:012}", 84_000_000 * expected - 42_000_000 + 600_000_000)
         )
     );
+    // The handle and hold must share a transaction. Later polls and disputed
+    // receipts cannot rewrite either row, even when four reads complete together.
+    let jobs: Vec<(String, String, bool, bool)> = sqlx::query_as(
+        "SELECT h.job_status, r.state, h.xmin=r.xmin, cardinality(h.waiting)=0
+         FROM celestia.response_handles h
+         JOIN celestia.reservations r USING(org_id,project_id,reservation_id)
+         WHERE r.key_id=$1 AND h.job_status IS NOT NULL ORDER BY h.job_status",
+    )
+    .bind(issue.id)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs,
+        [
+            ("cancelled".into(), "pending".into(), true, true),
+            ("completed".into(), "posted".into(), true, true),
+        ]
+    );
+    let conflicts: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM celestia.outbox o
+         JOIN celestia.response_handles h ON h.reservation_id::text=o.payload->>'reservation_id'
+         JOIN celestia.reservations r ON r.reservation_id=h.reservation_id
+         WHERE r.key_id=$1 AND o.kind='usage.conflict'",
+    )
+    .bind(issue.id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(conflicts, 1);
     let posted:i64=sqlx::query_scalar(
         "SELECT count(*) FROM celestia.reservations r JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
          JOIN celestia.usage_events u ON (u.org_id,u.project_id,u.reservation_id,u.event_id)=

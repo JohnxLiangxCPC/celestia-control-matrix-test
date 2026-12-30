@@ -1,6 +1,9 @@
-//! One HTTP/1.1 exchange over a directly verified TLS connection.
+//! HTTP/1.1 exchanges over directly verified TLS connections.
 //! No redirects, proxy environment, caller-supplied headers or automatic retries.
-use super::{Binding, Error, Result};
+use super::{
+    Binding, Error, Result,
+    pool::{Pool, Socket},
+};
 use axum::{
     body::Body,
     http::{HeaderValue, Request, Uri},
@@ -26,6 +29,7 @@ pub(crate) struct Endpoint {
     tls: TlsConnector,
     name: ServerName<'static>,
     token: HeaderValue,
+    idle: Pool,
     pub(crate) health: super::health::Health,
 }
 
@@ -56,6 +60,7 @@ impl Endpoint {
             || uri.authority().is_none_or(|a| a.as_str().contains('@'))
             || config.origin.contains('#')
             || !config.secret_ref.starts_with("vault://")
+            || config.max_idle_connections > 16
             || config.input_ceiling == 0
             || config.output_ceiling == 0
             || !(1..=300).contains(&config.timeout_secs)
@@ -110,6 +115,7 @@ impl Endpoint {
             tls: TlsConnector::from(Arc::new(tls)),
             name,
             token,
+            idle: Pool::default(),
             health: Default::default(),
         })
     }
@@ -118,13 +124,22 @@ impl Endpoint {
         Duration::from_secs(self.config.timeout_secs)
     }
 
-    pub async fn open(&self) -> Result<http1::SendRequest<Body>> {
+    // Only return a connection after validating the receipt and consuming the body.
+    pub fn recycle(&self, socket: Socket) {
+        self.idle.put(socket, self.config.max_idle_connections);
+    }
+
+    pub async fn open(&self) -> Result<Socket> {
+        if let Some(socket) = self.idle.take() {
+            return Ok(socket);
+        }
         let tcp = TcpStream::connect((
             self.uri.host().ok_or(Error::Invalid)?,
             self.uri.port_u16().unwrap_or(443),
         ))
         .await
         .map_err(|_| Error::Offline)?;
+        tcp.set_nodelay(true).map_err(|_| Error::Offline)?;
         let tls = self
             .tls
             .connect(self.name.clone(), tcp)
@@ -141,7 +156,7 @@ impl Endpoint {
 
     pub async fn send(
         &self,
-        mut socket: http1::SendRequest<Body>,
+        socket: &mut Socket,
         path: &str,
         data: Value,
         permit: &super::health::Permit,
@@ -151,6 +166,11 @@ impl Endpoint {
             Request::get(path)
         } else {
             Request::post(path)
+        };
+        let request = if self.config.max_idle_connections == 0 {
+            request.header("connection", "close")
+        } else {
+            request
         };
         let request = match self.format {
             None => request.header("authorization", self.token.clone()),
@@ -169,7 +189,6 @@ impl Endpoint {
                 "application/json"
             },
         )
-        .header("connection", "close")
         .body(if data.is_null() {
             Body::empty()
         } else {

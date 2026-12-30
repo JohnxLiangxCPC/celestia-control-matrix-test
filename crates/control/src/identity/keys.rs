@@ -28,6 +28,26 @@ pub struct KeyService<C> {
     pub clock: C,
 }
 
+/// Key authentication for one in-flight request. Never store across requests.
+/// The verified identity is available only through an exact grant check.
+pub struct VerifiedKey {
+    context: ExecutionContext,
+    permissions: std::collections::HashSet<String>,
+}
+
+impl VerifiedKey {
+    pub fn authorize(&self, action: &str, resource: &str) -> Result<&ExecutionContext, Failure> {
+        if action.is_empty()
+            || action.contains(':')
+            || resource.is_empty()
+            || !self.permissions.contains(&format!("{action}:{resource}"))
+        {
+            return Err(Failure::Forbidden);
+        }
+        Ok(&self.context)
+    }
+}
+
 pub struct Issue {
     pub principal: Uuid,
     pub permissions: Vec<String>,
@@ -260,6 +280,12 @@ impl<C: Clock> KeyService<C> {
         action: &str,
         resource: &str,
     ) -> Result<ExecutionContext, Failure> {
+        let verified = self.verify(key).await?;
+        verified.authorize(action, resource)?;
+        Ok(verified.context)
+    }
+
+    pub async fn verify(&self, key: &str) -> Result<VerifiedKey, Failure> {
         // The public prefix is a lookup hint only. Trust no identity before digest verification.
         const TOKEN_LEN: usize = "ct.".len() + 3 * (36 + 1) + 64;
         if key.len() != TOKEN_LEN {
@@ -295,16 +321,9 @@ impl<C: Clock> KeyService<C> {
             return Err(Failure::Unauthorized);
         }
         let permissions: Vec<String> = row.try_get("permissions")?;
-        if action.is_empty()
-            || action.contains(':')
-            || resource.is_empty()
-            || !permissions.contains(&format!("{action}:{resource}"))
-        {
-            return Err(Failure::Forbidden);
-        }
         let principal = row.try_get::<Uuid, _>("principal")?.to_string();
         tx.commit().await?;
-        Ok(ExecutionContext {
+        let context = ExecutionContext {
             schema_version: V1,
             scope: Scope {
                 org_id: tenant.org.to_string(),
@@ -320,6 +339,10 @@ impl<C: Clock> KeyService<C> {
             agent_id: None,
             delegation_depth: 0,
             policy_revision: 0,
+        };
+        Ok(VerifiedKey {
+            context,
+            permissions: permissions.into_iter().collect(),
         })
     }
 }

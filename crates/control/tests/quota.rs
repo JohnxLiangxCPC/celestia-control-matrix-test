@@ -164,3 +164,128 @@ async fn e04_event_replay_at_month_boundary() {
     assert_eq!(conflicts, 1);
     tx.commit().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn one_checkout_quotes_all_routes_and_fees() {
+    use gateway_contracts::registry::Target;
+    use gateway_control::quota::reserve::QuoteRequest;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let checkouts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&checkouts);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        })
+        .connect(&std::env::var("CELESTIA_TEST_URL").unwrap())
+        .await
+        .unwrap();
+    let org = "aaaaaaaa-0000-0000-0000-000000000000".parse().unwrap();
+    let db = Ledger {
+        pool,
+        tenant: Tenant { org, project: org },
+    };
+    let regular = Target {
+        provider: "local".into(),
+        model: "mock-text".into(),
+        rate_id: "text-v2".into(),
+        priority: 1,
+        weight: 100,
+    };
+    let cheaper = Target {
+        model: "discount".into(),
+        rate_id: "discount-v2".into(),
+        ..regular.clone()
+    };
+    let stale = Target {
+        rate_id: "text-v1".into(),
+        ..regular.clone()
+    };
+    let mismatch = Target {
+        model: "other".into(),
+        ..regular.clone()
+    };
+    let standard = QuoteRequest {
+        target: &regular,
+        input: 2000,
+        output: 80,
+    };
+    let cases = [
+        QuoteRequest {
+            target: &stale,
+            ..standard
+        },
+        QuoteRequest {
+            target: &cheaper,
+            ..standard
+        },
+        QuoteRequest {
+            target: &mismatch,
+            ..standard
+        },
+        standard,
+        QuoteRequest {
+            output: 40,
+            ..standard
+        },
+    ];
+    let now = JAN_END + 1;
+    let before = checkouts.load(Ordering::SeqCst);
+    let quotes = db
+        .quote_routes(&cases.repeat(16), Some("USD"), now, None)
+        .await
+        .unwrap();
+    assert_eq!(checkouts.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(quotes.len(), 48);
+    for &group in quotes.as_chunks::<3>().0 {
+        assert_eq!(
+            group,
+            [
+                (&cheaper, "0.00464".parse().unwrap()),
+                (&regular, "0.00928".parse().unwrap()),
+                (&regular, "0.00864".parse().unwrap()),
+            ]
+        );
+    }
+    let with_tool = db
+        .quote_routes(&cases, None, now, Some("web_search"))
+        .await
+        .unwrap();
+    assert_eq!(
+        with_tool,
+        [
+            (&regular, "0.00948".parse().unwrap()),
+            (&regular, "0.00884".parse().unwrap()),
+        ]
+    );
+    assert!(
+        db.quote_routes(&cases, Some("EUR"), now, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.quote_routes(&cases, None, now, Some("unknown"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.quote_routes(&cases, None, JAN_END, None).await.unwrap(),
+        [(&stale, "0.00464".parse().unwrap())]
+    );
+    let before = checkouts.load(Ordering::SeqCst);
+    assert!(
+        db.quote_routes(&[], None, now, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(checkouts.load(Ordering::SeqCst), before);
+}

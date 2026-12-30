@@ -1,5 +1,6 @@
 """A TLS origin plus a black-box API client. Both listeners stay on loopback."""
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import hashlib
@@ -18,6 +19,7 @@ from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
 calls = []
+connections = []
 jobs = {}
 operations = []
 deliveries = []
@@ -75,6 +77,12 @@ def token_piece(values):
 
 class Origin(BaseHTTPRequestHandler):
     signing = 0
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def setup(self):
+        super().setup()
+        self.connection_id = object()
 
     def token(self):
         body = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
@@ -158,6 +166,7 @@ class Origin(BaseHTTPRequestHandler):
     def translated(self):
         assert "Authorization" not in self.headers
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        connections.append(self.connection_id)
         calls.append(data)
         stream = self.headers["Accept"] == "text/event-stream"
         if self.path == "/v1/messages":
@@ -233,6 +242,7 @@ class Origin(BaseHTTPRequestHandler):
         if not stream:
             return self.send_json(value)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
         self.end_headers()
         for frame in frames:
             self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
@@ -253,6 +263,7 @@ class Origin(BaseHTTPRequestHandler):
                 assert deliveries[0] == data
             deliveries.append(data)
             self.send_response(503 if len(deliveries) == 1 else 204)
+            self.send_header("Connection", "close")
             self.end_headers()
             return
         if self.path.endswith("/cancel"):
@@ -265,6 +276,7 @@ class Origin(BaseHTTPRequestHandler):
             self.send_json(item)
             return
         assert data["model"] in ("mock-text", "interrupted", "discount")
+        connections.append(self.connection_id)
         calls.append(data)
         if self.path == "/v1/responses":
             assert (
@@ -277,9 +289,13 @@ class Origin(BaseHTTPRequestHandler):
             )
             if data["input"] == "question" and data.get("stream"):
                 time.sleep(0.05)
+            if data["input"] == "lost-reply":
+                self.close_connection = True
+                return
             if data["input"] == "throttled":
                 self.send_response(429)
                 self.send_header("Retry-After", "2")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             self.send_response(200)
@@ -392,6 +408,7 @@ class Origin(BaseHTTPRequestHandler):
         if data["messages"][0]["content"] == "reject":
             self.send_response(307)
             self.send_header("Location", "https://localhost/redirect")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b"private-error")
             return
@@ -400,6 +417,7 @@ class Origin(BaseHTTPRequestHandler):
         if data.get("stream"):
             assert data["stream_options"]["include_usage"]
             self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
             self.end_headers()
             for frame in [
                 dict(choices=[{"delta": {"content": "ok"}}]),
@@ -427,6 +445,7 @@ class Origin(BaseHTTPRequestHandler):
 
     def stream_response(self, value, interrupt=False):
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
         initial = dict(value, status="in_progress", output=[], usage=None)
         frames = [
@@ -504,8 +523,9 @@ class Origin(BaseHTTPRequestHandler):
                 + json.dumps(dict(type=name, sequence_number=seq, **payload))
                 + "\r\n\r\n"
             ).encode()
-            self.wfile.write(raw[:19])
-            self.wfile.write(raw[19:])
+            for chunk in (raw[:19], raw[19:]):
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+        self.wfile.write(b"0\r\n\r\n")
 
     def send_json(self, value):
         payload = json.dumps(value).encode()
@@ -657,6 +677,8 @@ with TemporaryDirectory() as tmp:
         chat["messages"][0]["content"] = "reject"
         request(chat, 502)
         assert len(calls) == 3
+        assert connections[0] is connections[1]
+        assert connections[1] is not connections[2]  # Server requested close.
         basic = dict(model="review", input="question", max_output_tokens=80)
         request(basic, 401, "/responses", key="unauthorized")
         request(dict(basic, store="true"), 400, "/responses")
@@ -689,6 +711,7 @@ with TemporaryDirectory() as tmp:
         ]
         function = dict(basic, tools=tools)
         result = json.loads(request(function, 200, "/responses"))["output"][0]
+        assert connections[5] is not connections[6]  # Missing SSE terminal.
         assert result["type"] == "function_call" and result["name"] == "lookup"
         assert json.loads(result["arguments"]) == {"number": 7}
         wire = request(dict(function, stream=True), 200, "/responses")
@@ -728,11 +751,17 @@ with TemporaryDirectory() as tmp:
         for invalid in ("missing", "bad-cache", "bad-output"):
             request(dict(basic, input=invalid), 502, "/responses")
         assert len(calls) == 14
+        assert (
+            len(set(connections[11:14])) == 3
+        )  # Invalid receipts retire their connection.
         if os.environ.get("CELESTIA_TEST_SDK", "1") == "1":
             from agent_client import exercise
 
             asyncio.run(exercise(client["port"], client["key"]))
             assert len(calls) == 18
+            assert (
+                len(set(connections[14:18])) == 1
+            )  # Four SDK turns, one TLS connection.
             for i in (14, 16):
                 assert calls[i]["tools"][0]["name"] == "lookup"
                 assert calls[i + 1]["input"][-1]["type"] == "function_call_output"
@@ -778,8 +807,26 @@ with TemporaryDirectory() as tmp:
         request({}, 404, path + "/cancel", client["second"])
         request(dict(basic, previous_response_id=queued["id"]), 404, "/responses")
         assert not operations
-        for expected in ["in_progress", "completed", "completed"]:
-            assert json.loads(request(None, 200, path))["status"] == expected
+        assert json.loads(request(None, 200, path))["status"] == "in_progress"
+        with ThreadPoolExecutor(max_workers=4) as readers:
+            replies = list(readers.map(lambda _: request(None, 200, path), range(4)))
+        assert all(json.loads(body)["status"] == "completed" for body in replies)
+        finished = jobs[queued["id"]]
+        # The same terminal status cannot silently replace pending tool IDs.
+        jobs[queued["id"]] = dict(
+            finished,
+            output=[
+                dict(
+                    type="function_call", name="lookup", arguments="{}", call_id="late"
+                )
+            ],
+        )
+        request(None, 502, path)
+        jobs[queued["id"]] = dict(
+            finished, usage=dict(finished["usage"], output_tokens=4, total_tokens=14)
+        )
+        request(None, 502, path)
+        jobs[queued["id"]] = finished
         assert json.loads(request({}, 200, path + "/cancel"))["status"] == "completed"
         aborted = json.loads(request(bg, 200, "/responses"))
         path = "/responses/" + aborted["id"]
@@ -790,6 +837,9 @@ with TemporaryDirectory() as tmp:
         assert operations.count(("cancel", aborted["id"])) == 1
         assert ("cancel", queued["id"]) not in operations
         request(dict(basic, previous_response_id=aborted["id"]), 404, "/responses")
+        # A late contradictory completion must never turn the cancelled job into a charge.
+        jobs[aborted["id"]] = dict(reply(), id=aborted["id"])
+        request(None, 502, path)
         request(None, 404, "/responses/resp_unknown")
         remote = dict(
             type="mcp",
@@ -880,6 +930,9 @@ with TemporaryDirectory() as tmp:
         large = dict(priced, max_output_tokens=150)
         request(large, 200, "/responses")
         assert calls[-1]["model"] == "mock-text"
+        assert (
+            connections[-1] is not connections[-2]
+        )  # Same origin, different bindings.
         before = len(calls)
         request(large, 403, "/responses", client["limited"])
         request(dict(priced, tier="premium"), 400, "/responses", client["limited"])
@@ -906,4 +959,7 @@ with TemporaryDirectory() as tmp:
                     == "Test"
                 )
         request(dict(basic, tools=[web], input="unused"), 200, "/responses")
+        before = len(calls)
+        request(dict(basic, input="lost-reply"), 502, "/responses")
+        assert len(calls) == before + 1 and connections[-1] is connections[-2]
         server.shutdown()

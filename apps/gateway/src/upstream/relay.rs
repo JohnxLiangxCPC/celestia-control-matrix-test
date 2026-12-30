@@ -1,5 +1,6 @@
 //! A reservation follows a single physical exchange, including after the HTTP handler returns.
 use super::{Endpoint, Error, Result, history::Stored, telemetry::Trace};
+use axum::body::BodyDataStream;
 use axum::{
     Json,
     body::{Body, to_bytes},
@@ -9,7 +10,6 @@ use gateway_control::quota::{Ledger, settle::Posting};
 use gateway_llm::providers::responses::Translation;
 use gateway_llm::sse::{Decoder, Event};
 use gateway_runtime::ports::TokenUsage;
-use hyper::body::Incoming;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::{
@@ -155,7 +155,7 @@ impl Call {
             "/v1/chat/completions".into()
         };
         let deadline = Instant::now() + endpoint.timeout();
-        let socket = timeout_at(deadline, endpoint.open())
+        let mut socket = timeout_at(deadline, endpoint.open())
             .await
             .unwrap_or(Err(Error::TimedOut))
             .inspect_err(|_| self.permit.offline())?;
@@ -171,12 +171,15 @@ impl Call {
             return Err(Error::Store);
         }
         receipt.phase = Phase::Dispatched;
-        let incoming = timeout_at(deadline, endpoint.send(socket, &path, data, &self.permit))
-            .await
-            .map_err(|_| {
-                self.permit.offline();
-                Error::TimedOut
-            })??;
+        let incoming = timeout_at(
+            deadline,
+            endpoint.send(&mut socket, &path, data, &self.permit),
+        )
+        .await
+        .map_err(|_| {
+            self.permit.offline();
+            Error::TimedOut
+        })??;
         if !stream {
             let bytes = timeout_at(deadline, to_bytes(Body::new(incoming), RESPONSE_LIMIT))
                 .await
@@ -200,6 +203,7 @@ impl Call {
                 if let Some(t) = &mut receipt.trace {
                     t.deferred();
                 }
+                endpoint.recycle(socket);
                 return Ok(reply);
             }
             let mut reference = None;
@@ -260,13 +264,15 @@ impl Call {
                 )
                 .await?;
             }
+            endpoint.recycle(socket);
             return Ok(Json(value).into_response());
         }
         let (tx, rx) = mpsc::channel::<String>(2);
         tokio::spawn(async move {
+            let mut input = Body::new(incoming).into_data_stream();
             let result = tokio::select! {
                 _=tx.closed()=>return,
-                v=timeout_at(deadline,pump(incoming,&alias,&tx,self.responses,store,&mut receipt.trace,translation))=>v,
+                v=timeout_at(deadline,pump(&mut input,&alias,&tx,self.responses,store,&mut receipt.trace,translation))=>v,
             };
             if let Ok(Ok((usage, terminal, stored))) = result
                 && receipt.post(usage, None).await.is_ok()
@@ -285,7 +291,19 @@ impl Call {
                 {
                     return;
                 }
-                let _ = tx.send(terminal).await;
+                if tx.send(terminal).await.is_err() {
+                    return;
+                }
+                // Do not add a round trip to client-visible completion. Only reuse
+                // clean HTTP framing, including the last chunk of a chunked SSE body.
+                drop(tx);
+                let drain = Instant::now() + std::time::Duration::from_millis(100);
+                if matches!(
+                    timeout_at(deadline.min(drain), input.next()).await,
+                    Ok(None)
+                ) {
+                    endpoint.recycle(socket);
+                }
             }
         });
         let body =
@@ -302,7 +320,7 @@ impl Call {
 }
 
 async fn pump(
-    body: Incoming,
+    input: &mut BodyDataStream,
     alias: &Value,
     tx: &mpsc::Sender<String>,
     responses: bool,
@@ -310,7 +328,6 @@ async fn pump(
     trace: &mut Option<Trace>,
     mut translation: Option<Translation>,
 ) -> Result<(TokenUsage, String, Option<Stored>)> {
-    let mut input = Body::new(body).into_data_stream();
     let mut decoder = Decoder::default();
     let mut native = gateway_llm::responses::Stream::default();
     let mut usage = None;

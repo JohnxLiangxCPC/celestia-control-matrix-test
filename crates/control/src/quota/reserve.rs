@@ -217,7 +217,86 @@ impl Ledger {
     }
 }
 
+/// A compatible route and the ceilings that will be enforced on its wire request.
+#[derive(Clone, Copy)]
+pub struct QuoteRequest<'a> {
+    pub target: &'a gateway_contracts::registry::Target,
+    pub input: u32,
+    pub output: u32,
+}
+
 impl Ledger {
+    /// Price all authorized candidates in one tenant snapshot. Retain input order for
+    /// weighted selection. A missing or mismatched price makes only that route ineligible.
+    pub async fn quote_routes<'a>(
+        &self,
+        candidates: &[QuoteRequest<'a>],
+        currency: Option<&str>,
+        now: i64,
+        tool: Option<&str>,
+    ) -> ResultDb<Vec<(&'a gateway_contracts::registry::Target, Amount)>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<_> = candidates
+            .iter()
+            .map(|c| c.target.rate_id.as_str())
+            .collect();
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let rows = sqlx::query(
+            "SELECT p.rate_id,p.provider,p.model,
+                    greatest(p.input_price,p.cached_price)::text AS input,
+                    p.output_price::text AS output,coalesce(h.unit_price,0)::text AS fee
+             FROM celestia.price_versions p
+             LEFT JOIN celestia.hosted_tool_prices h
+               ON (h.org_id,h.project_id,h.rate_id)=(p.org_id,p.project_id,p.rate_id) AND h.kind=$4
+             WHERE p.rate_id=ANY($1) AND ($2::text IS NULL OR p.currency=$2)
+               AND p.effective_from<=to_timestamp($3::bigint) AND p.effective_until>to_timestamp($3::bigint)
+               AND ($4::text IS NULL OR h.kind IS NOT NULL)",
+        )
+        .bind(ids)
+        .bind(currency)
+        .bind(now)
+        .bind(tool)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut prices = std::collections::HashMap::with_capacity(rows.len());
+        for row in &rows {
+            prices.insert(row.try_get::<&str, _>("rate_id")?, row);
+        }
+        let mut quotes = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let t = c.target;
+            let Some(row) = prices.get(t.rate_id.as_str()) else {
+                continue;
+            };
+            if row.try_get::<&str, _>("provider")? != t.provider
+                || row.try_get::<&str, _>("model")? != t.model
+            {
+                continue;
+            }
+            let price = |name: &str| -> ResultDb<Amount> {
+                row.try_get::<&str, _>(name)?
+                    .parse()
+                    .map_err(|_| Error::Invalid)
+            };
+            let input = price("input")?
+                .checked_mul(u64::from(c.input))
+                .ok_or(Error::Invalid)?;
+            let output = price("output")?
+                .checked_mul(u64::from(c.output))
+                .ok_or(Error::Invalid)?;
+            let fee = price("fee")?;
+            let amount = input
+                .checked_add(output)
+                .and_then(|v| v.checked_add(fee))
+                .ok_or(Error::Invalid)?;
+            quotes.push((t, amount));
+        }
+        Ok(quotes)
+    }
+
     /// Quotes compare only prices effective at the same instant in one currency.
     /// The reservation transaction independently checks the selected price version.
     pub async fn active_bound(
@@ -228,18 +307,20 @@ impl Ledger {
         input: u32,
         output: u32,
     ) -> ResultDb<Option<Amount>> {
-        let mut tx = self.tenant.begin(&self.pool).await?;
-        let amount:Option<String>=sqlx::query_scalar(
-            "SELECT (greatest(input_price,cached_price)*$4::bigint+output_price*$5::bigint)::text
-             FROM celestia.price_versions WHERE rate_id=$1 AND provider=$2 AND model=$3
-             AND currency=$6 AND effective_from<=to_timestamp($7::bigint) AND effective_until>to_timestamp($7::bigint)")
-            .bind(&target.rate_id).bind(&target.provider).bind(&target.model)
-            .bind(i64::from(input)).bind(i64::from(output)).bind(currency).bind(now)
-            .fetch_optional(&mut *tx).await?;
-        tx.commit().await?;
-        amount
-            .map(|s| s.parse().map_err(|_| Error::Invalid))
-            .transpose()
+        Ok(self
+            .quote_routes(
+                &[QuoteRequest {
+                    target,
+                    input,
+                    output,
+                }],
+                Some(currency),
+                now,
+                None,
+            )
+            .await?
+            .first()
+            .map(|(_, price)| *price))
     }
 }
 

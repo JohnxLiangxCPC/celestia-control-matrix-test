@@ -3,6 +3,7 @@ pub(crate) mod background;
 mod health;
 pub(crate) mod history;
 pub(crate) mod hosted;
+mod pool;
 mod relay;
 pub(crate) mod remote;
 pub(crate) mod telemetry;
@@ -44,6 +45,8 @@ struct Binding {
     input_ceiling: u32,
     output_ceiling: u32,
     timeout_secs: u64,
+    #[serde(default = "idle_limit")]
+    max_idle_connections: u8,
     storage_deployment: Option<Uuid>,
     required_alias: Option<String>,
     #[serde(default)]
@@ -74,6 +77,9 @@ pub(crate) enum Error {
     Store,
     Consumed,
     InputBlocked,
+}
+fn idle_limit() -> u8 {
+    4
 }
 fn native() -> String {
     "openai_compatible".into()

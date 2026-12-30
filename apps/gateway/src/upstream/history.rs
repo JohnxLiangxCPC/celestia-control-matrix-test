@@ -1,6 +1,7 @@
 //! Stored references are capabilities of a single authorized key and deployment.
 use super::{Endpoint, Error, Result};
 use gateway_control::quota::Ledger;
+use gateway_runtime::ports::TokenUsage;
 use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
@@ -10,6 +11,8 @@ pub(crate) struct Handle {
     pub reservation: Uuid,
     pub status: Option<String>,
     pub posted: bool,
+    pending: bool,
+    usage: Option<TokenUsage>,
     pub remote: Option<String>,
     pub approval: Option<String>,
     pub consumed: bool,
@@ -21,6 +24,17 @@ pub(crate) struct Handle {
     secret_ref: String,
 }
 impl Handle {
+    /// Skip a second transaction only for an identical, already accounted receipt.
+    pub fn accounted(&self, status: &str, calls: &[String], usage: Option<&TokenUsage>) -> bool {
+        self.status.as_deref() == Some(status)
+            && self.waiting == calls
+            && match status {
+                "queued" | "in_progress" => true,
+                _ if usage.is_some() => self.posted && self.usage.as_ref() == usage,
+                _ => self.pending,
+            }
+    }
+
     pub fn matches(&self, endpoint: &Endpoint) -> bool {
         let b = &endpoint.config;
         b.storage_deployment == Some(self.deployment)
@@ -43,8 +57,12 @@ pub(crate) async fn lookup(
         .begin(&ledger.pool)
         .await
         .map_err(|_| Error::Store)?;
-    let row=sqlx::query("SELECT reservation_id,remote_tool,approval_id,consumed,job_status,r.state,alias,waiting,deployment,h.provider,h.model,origin,secret_ref
+    let row=sqlx::query("SELECT h.reservation_id,remote_tool,approval_id,consumed,job_status,r.state,alias,waiting,deployment,h.provider,h.model,origin,secret_ref,
+               u.input_uncached,u.input_cached,u.output
         FROM celestia.response_handles h JOIN celestia.reservations r USING(org_id,project_id,reservation_id)
+        LEFT JOIN celestia.usage_events u ON h.job_status IS NOT NULL AND r.state='posted'
+          AND (u.org_id,u.project_id,u.reservation_id,u.event_id)=
+              (h.org_id,h.project_id,h.reservation_id,h.reservation_id)
         WHERE h.response_id=$1 AND h.principal=$2 AND r.key_id=$3 AND r.task_id IS NOT DISTINCT FROM $4
           AND h.expires_at>now() ")
         .bind(id).bind(principal).bind(key).bind(task).fetch_optional(&mut *tx).await.map_err(|_|Error::Store)?;
@@ -56,7 +74,15 @@ pub(crate) async fn lookup(
         consumed: r.get("consumed"),
         reservation: r.get("reservation_id"),
         status: r.get("job_status"),
-        posted: r.get::<String, _>("state") == "posted",
+        posted: r.get::<&str, _>("state") == "posted",
+        pending: r.get::<&str, _>("state") == "pending",
+        usage: r
+            .get::<Option<i64>, _>("input_uncached")
+            .map(|uncached| TokenUsage {
+                input_uncached: uncached as u64,
+                input_cached: r.get::<i64, _>("input_cached") as u64,
+                output: r.get::<i64, _>("output") as u64,
+            }),
         waiting: r.get("waiting"),
         deployment: r.get("deployment"),
         provider: r.get("provider"),

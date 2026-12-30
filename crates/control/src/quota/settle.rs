@@ -37,17 +37,30 @@ impl Ledger {
         usage: &TokenUsage,
         tool: Option<&str>,
     ) -> ResultDb<Posting> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let outcome = self.settle_in(&mut tx, id, event, usage, tool).await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    async fn settle_in(
+        &self,
+        tx: &mut Tx,
+        id: Uuid,
+        event: Uuid,
+        usage: &TokenUsage,
+        tool: Option<&str>,
+    ) -> ResultDb<Posting> {
         let tokens = [usage.input_uncached, usage.input_cached, usage.output];
         if tokens.iter().any(|&x| x > i64::MAX as u64) {
             return Err(Error::Invalid);
         }
-        let mut tx = self.tenant.begin(&self.pool).await?;
         let row = sqlx::query(
             "SELECT state,windows,rate_id FROM celestia.reservations
             WHERE reservation_id=$1 FOR UPDATE",
         )
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(Error::Missing)?;
         let state: &str = row.try_get("state")?;
@@ -55,7 +68,7 @@ impl Ledger {
             return Err(Error::Conflict);
         }
         let fee = if let Some(kind) = tool {
-            sqlx::query_scalar::<_,String>("SELECT unit_price::text FROM celestia.hosted_tool_prices WHERE rate_id=$1 AND kind=$2").bind(row.try_get::<String,_>("rate_id")?).bind(kind).fetch_optional(&mut *tx).await?.ok_or(Error::Missing)?
+            sqlx::query_scalar::<_,String>("SELECT unit_price::text FROM celestia.hosted_tool_prices WHERE rate_id=$1 AND kind=$2").bind(row.try_get::<String,_>("rate_id")?).bind(kind).fetch_optional(&mut **tx).await?.ok_or(Error::Missing)?
         } else {
             "0".into()
         };
@@ -71,7 +84,7 @@ impl Ledger {
         .bind(tokens[0] as i64)
         .bind(tokens[1] as i64)
         .bind(tokens[2] as i64).bind(tool).bind(&fee)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         if state == "posted" || inserted.rows_affected() == 0 {
             let identical:bool=sqlx::query_scalar("SELECT EXISTS(
@@ -84,18 +97,17 @@ impl Ledger {
                 (u.input_uncached,u.input_cached,u.output)=($3,$4,$5) AND
                 (incoming.input_uncached,incoming.input_cached,incoming.output)=($3,$4,$5))")
                 .bind(id).bind(event).bind(tokens[0] as i64).bind(tokens[1] as i64).bind(tokens[2] as i64).bind(tool).bind(&fee)
-                .fetch_one(&mut *tx).await?;
+                .fetch_one(&mut **tx).await?;
             if !identical {
-                self.notify(&mut tx, id, "usage.conflict", event).await?;
+                self.notify(tx, id, "usage.conflict", event).await?;
             }
-            tx.commit().await?;
             return Ok(if identical {
                 Posting::Duplicate
             } else {
                 Posting::Quarantined
             });
         }
-        lock_windows(&mut tx, &row.try_get::<Vec<Uuid>, _>("windows")?).await?;
+        lock_windows(tx, &row.try_get::<Vec<Uuid>, _>("windows")?).await?;
         let amount:String=sqlx::query_scalar("INSERT INTO celestia.ledger_entries
             (org_id,project_id,reservation_id,entry_id,amount,currency)
             SELECT r.org_id,r.project_id,r.reservation_id,u.event_id,
@@ -103,7 +115,7 @@ impl Ledger {
             FROM celestia.reservations r JOIN celestia.price_versions p USING(org_id,project_id,rate_id)
             JOIN celestia.usage_events u USING(org_id,project_id,reservation_id)
             WHERE r.reservation_id=$1 AND u.event_id=$2 RETURNING amount::text")
-            .bind(id).bind(event).fetch_one(&mut *tx).await?;
+            .bind(id).bind(event).fetch_one(&mut **tx).await?;
         let over: Vec<bool> = sqlx::query_scalar(
             "UPDATE celestia.budget_windows w
             SET held=held-r.estimate,spent=spent+$2::text::numeric
@@ -112,19 +124,83 @@ impl Ledger {
         )
         .bind(id)
         .bind(&amount)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut **tx)
         .await?;
         sqlx::query("UPDATE celestia.reservations SET state='posted' WHERE reservation_id=$1")
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        self.notify(&mut tx, id, "usage.posted", event).await?;
+        self.notify(tx, id, "usage.posted", event).await?;
         if over.contains(&true) {
-            self.notify(&mut tx, id, "usage.overrun", event).await?;
+            self.notify(tx, id, "usage.overrun", event).await?;
         }
         let amount = amount.parse().map_err(|_| Error::Invalid)?;
-        tx.commit().await?;
         Ok(Posting::Posted(amount))
+    }
+
+    /// Serialize the job transition and posting under one transaction. A late
+    /// result must not charge a cancelled job or replace a prior tool call ID.
+    pub async fn observe_background(
+        &self,
+        id: Uuid,
+        next: &str,
+        waiting: &[String],
+        usage: Option<&TokenUsage>,
+    ) -> ResultDb<()> {
+        let active = match next {
+            "queued" | "in_progress" if usage.is_none() => true,
+            "completed" | "incomplete" if usage.is_some() => false,
+            "failed" | "cancelled" => false,
+            _ => return Err(Error::Invalid),
+        };
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let (current, calls): (String, Vec<String>) = sqlx::query_as(
+            "SELECT job_status,waiting FROM celestia.response_handles
+             WHERE reservation_id=$1 AND job_status IS NOT NULL AND expires_at>now()
+             FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::Missing)?;
+        match current.as_str() {
+            "queued" => (),
+            "in_progress" if next != "queued" => (),
+            _ if current == next && calls == waiting => (),
+            _ => return Err(Error::Conflict),
+        }
+        if let Some(usage) = usage {
+            // The reservation ID is also the idempotent background usage event ID.
+            if self.settle_in(&mut tx, id, id, usage, None).await? == Posting::Quarantined {
+                // Keep the conflict notification, without applying the disputed transition.
+                tx.commit().await?;
+                return Err(Error::Conflict);
+            }
+        } else if !active {
+            let changed = sqlx::query(
+                "UPDATE celestia.reservations SET state='pending'
+                 WHERE reservation_id=$1 AND state IN ('dispatched','pending')",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(Error::Conflict);
+            }
+        }
+        if current != next || calls != waiting {
+            sqlx::query(
+                "UPDATE celestia.response_handles SET job_status=$2,waiting=$3
+                         WHERE reservation_id=$1",
+            )
+            .bind(id)
+            .bind(next)
+            .bind(waiting)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn adjust(

@@ -18,7 +18,7 @@ use gateway_runtime::{
     snapshot::{Installed, Inventory},
 };
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::sync::{Arc, atomic::Ordering};
 use tower::ServiceExt;
 
@@ -54,7 +54,15 @@ async fn call(router: &Router, key: &str, alias: Option<&str>, stream: bool) -> 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL"]
 async fn authenticated_catalog_and_chat() {
-    let pool = PgPool::connect(&std::env::var("CELESTIA_TEST_URL").unwrap())
+    let checkouts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&checkouts);
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(true) })
+        })
+        .connect(&std::env::var("CELESTIA_TEST_URL").unwrap())
         .await
         .unwrap();
     let scope = Tenant {
@@ -71,7 +79,11 @@ async fn authenticated_catalog_and_chat() {
             scope.org,
             Issue {
                 principal: scope.org,
-                permissions: vec!["model:review".into(), "model:broken".into()],
+                permissions: vec![
+                    "model:review".into(),
+                    "model:broken".into(),
+                    "model:denied".into(),
+                ],
                 expires_ms: ((FEB + 60) * 1000) as i64,
                 idempotency_key: "models".into(),
                 rotate: None,
@@ -102,6 +114,15 @@ async fn authenticated_catalog_and_chat() {
     };
     let normal = target("mock-text", "text-v2", 2);
     draft.routes.insert("hidden".into(), vec![normal.clone()]);
+    // Many aliases are permitted for the principal but absent on this key.
+    draft.routes.insert("denied".into(), vec![normal.clone()]);
+    draft.policies[0].deny.push("model:denied".into());
+    for i in 0..60 {
+        let name = format!("extra-{i}");
+        draft.policies[0].allow.push(format!("model:{name}"));
+        draft.routes.insert(name, vec![normal.clone()]);
+    }
+
     draft.routes.insert(
         "broken".into(),
         vec![target("interrupted", "interrupted-v2", 1), normal.clone()],
@@ -110,6 +131,7 @@ async fn authenticated_catalog_and_chat() {
         "review".into(),
         vec![target("offline", "offline-v2", 1), normal],
     );
+    assert_eq!(draft.routes.len(), 64);
     let node = Node {
         id: "east".into(),
         scope: draft.scope.clone(),
@@ -147,10 +169,15 @@ async fn authenticated_catalog_and_chat() {
     let svc = Arc::new(ModelService::new(keys, installed, catalog, 3));
     let app = svc.clone().routes();
     assert_eq!(call(&app, "unknown", None, false).await.0, 401);
+    let before = checkouts.load(Ordering::SeqCst);
     let (status, models) = call(&app, &key, None, false).await;
+    assert_eq!(checkouts.load(Ordering::SeqCst) - before, 1);
     assert_eq!(status, 200);
     assert!(models.contains("review") && !models.contains("hidden"));
+    let list: serde_json::Value = serde_json::from_str(&models).unwrap();
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
     assert_eq!(call(&app, &key, Some("hidden"), false).await.0, 403);
+    assert_eq!(call(&app, &key, Some("denied"), false).await.0, 403);
     assert_eq!(svc.calls.load(Ordering::SeqCst), 0);
     let (status, reply) = call(&app, &key, Some("review"), false).await;
     assert_eq!(status, 200);
