@@ -100,7 +100,13 @@ paths:
   /v1/responses:
     post:
       operationId: createResponse
-      description: Requires a scoped Bearer project key and an operator-configured upstream listener. Provider storage is disabled.
+      description: |
+        Requires the upstream listener and a scoped project key. Requests default to
+        stateless operation. Retention, remote MCP reads and hosted tools each require
+        an approved deployment. The gateway validates prior tool calls and authorizes
+        each continuation against its current policy.
+      security: &projectAuth
+        - projectKey: []
       requestBody:
         required: true
         content:
@@ -117,7 +123,9 @@ paths:
                     - type: array
                       minItems: 1
                       maxItems: 256
-                      items: { type: object, description: Text messages or client-side function calls and outputs or opaque reasoning items }
+                      items:
+                        type: object
+                        description: Text messages, function calls and results, opaque reasoning or an MCP approval response.
                 instructions: { type: string }
                 include:
                   type: array
@@ -133,43 +141,165 @@ paths:
                   type: array
                   maxItems: 64
                   items:
-                    type: object
-                    additionalProperties: false
-                    required: [type, name, parameters]
-                    properties:
-                      type: { const: function }
-                      name: { type: string, pattern: '^[a-zA-Z0-9_-]{1,64}$' }
-                      parameters: { type: object }
-                      description: { type: string }
-                      strict: { type: boolean }
+                    oneOf:
+                      - type: object
+                        additionalProperties: false
+                        required: [type, name, parameters]
+                        properties:
+                          type: { const: function }
+                          name: &toolName { type: string, pattern: '^[a-zA-Z0-9_-]{1,64}$' }
+                          parameters:
+                            type: object
+                            required: [type]
+                            properties:
+                              type: { const: object }
+                          description: { type: string }
+                          strict: { type: boolean }
+                      - type: object
+                        additionalProperties: false
+                        required: [type, server_label, server_url, allowed_tools, require_approval]
+                        properties:
+                          type: { const: mcp }
+                          server_label: *toolName
+                          server_url: { type: string, pattern: '^https://[^@?#]+$', maxLength: 256 }
+                          allowed_tools:
+                            type: array
+                            minItems: 1
+                            maxItems: 1
+                            items: *toolName
+                          require_approval: { const: always }
+                      - type: object
+                        additionalProperties: false
+                        required: [type]
+                        properties:
+                          type: { const: web_search }
+                      - type: object
+                        additionalProperties: false
+                        required: [type, vector_store_ids]
+                        properties:
+                          type: { const: file_search }
+                          vector_store_ids:
+                            type: array
+                            minItems: 1
+                            maxItems: 1
+                            items: { type: string, minLength: 1, maxLength: 256 }
+                      - type: object
+                        additionalProperties: false
+                        required: [type, container]
+                        properties:
+                          type: { const: code_interpreter }
+                          container: { type: string, minLength: 1, maxLength: 256, not: { const: auto } }
                 tool_choice:
                   oneOf:
                     - { enum: [auto, none, required] }
-                    - { type: object, required: [type, name] }
+                    - type: object
+                      required: [type, name]
+                      additionalProperties: false
+                      properties:
+                        type: { const: function }
+                        name: *toolName
                 parallel_tool_calls: { type: boolean }
                 max_output_tokens: { type: integer, minimum: 1, maximum: 4294967295 }
-                store: { const: false }
-                stream: { type: boolean }
+                store: { type: boolean, default: false }
+                previous_response_id: &responseId { type: string, pattern: '^resp_[A-Za-z0-9_-]{1,200}$' }
+                background: { type: boolean, default: false }
+                stream: { type: boolean, default: false }
                 temperature: { type: number, minimum: 0, maximum: 2 }
                 top_p: { type: number, minimum: 0, maximum: 1 }
+              allOf:
+                - if:
+                    required: [background]
+                    properties:
+                      background: { const: true }
+                  then:
+                    required: [store]
+                    properties:
+                      store: { const: true }
+                      stream: { const: false }
+                - if:
+                    required: [tools]
+                    properties:
+                      tools:
+                        contains:
+                          properties:
+                            type: { enum: [mcp, web_search, file_search, code_interpreter] }
+                  then:
+                    properties:
+                      tools: { maxItems: 1 }
+                      stream: { const: false }
+                      background: { const: false }
+                      parallel_tool_calls: { const: false }
+                    not: { required: [tool_choice] }
+                    if:
+                      properties:
+                        tools:
+                          contains:
+                            properties:
+                              type: { const: mcp }
+                    then:
+                      required: [store]
+                      properties:
+                        store: { const: true }
+                    else:
+                      properties:
+                        store: { const: false }
+                      not: { required: [previous_response_id] }
       responses:
         '200':
-          description: Response with scoped model alias and complete token usage
+          description: Scoped response or ordered event stream. Poll background work to observe settlement.
           content:
             text/event-stream:
               schema: { type: string, description: Ordered native response events }
-            application/json:
+            application/json: &responseJson
               schema:
                 type: object
-                required: [id, object, status, model, output, usage]
+                required: [id, object, status, model, output]
                 properties:
                   id: { type: string }
                   object: { const: response }
-                  status: { enum: [completed, incomplete] }
+                  status: { enum: [queued, in_progress, completed, incomplete, cancelled, failed] }
                   model: { type: string }
                   output: { type: array, items: { type: object } }
                   usage:
-                    type: object
+                    type: [object, 'null']
                     required: [input_tokens, output_tokens, total_tokens]
+                if:
+                  properties:
+                    status: { enum: [completed, incomplete] }
+                then:
+                  required: [usage]
+                  properties:
+                    usage: { type: object }
         default:
           description: Invalid input, authorization, budget or upstream failure
+  /v1/responses/{id}:
+    parameters: &jobParameters
+      - name: id
+        in: path
+        required: true
+        schema: *responseId
+    get:
+      operationId: retrieveResponse
+      description: Poll background work using the original project key and approved deployment.
+      security: *projectAuth
+      responses: &jobResponses
+        '200':
+          description: Latest provider observation. A terminal receipt settles usage at most once.
+          content:
+            application/json: *responseJson
+        '404':
+          description: Unknown, inaccessible or expired background response
+        default:
+          description: Authorization, storage or upstream failure
+  /v1/responses/{id}/cancel:
+    parameters: *jobParameters
+    post:
+      operationId: cancelResponse
+      description: Forward cancellation at most once. Continue polling while the job is active.
+      security: *projectAuth
+      responses: *jobResponses
+components:
+  securitySchemes:
+    projectKey:
+      type: http
+      scheme: bearer
