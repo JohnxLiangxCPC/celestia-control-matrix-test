@@ -51,6 +51,12 @@ async function login(page: Page, role: keyof typeof roles) {
         : path === "usage"
           ? [
               {
+                request_id: id,
+                attempt_id: id,
+                task_id: id,
+                input_uncached: "95",
+                input_cached: "5",
+                output_tokens: "31",
                 posted: "0.003600000000",
                 state: "posted",
                 estimate: "0.10",
@@ -162,4 +168,18 @@ test("auditor sees partial failure, can retry, and has no write controls", async
   await page.getByText("Trial request").click();
   await expect(page.getByRole("alert")).toContainText("Access denied");
   expect(writes).toEqual([]);
+});
+
+test("auditor can inspect per-attempt token categories", async ({ page }) => {
+  await login(page, "Auditor");
+  await page.getByRole("link", { name: "Budget & usage" }).click();
+  await page.getByText("View attempt").click();
+  for (const label of [
+    "Task " + id,
+    "Cached input 5",
+    "Uncached input 95",
+    "Output (including reasoning) 31",
+  ]) {
+    await expect(page.getByText(label, { exact: true })).toBeVisible();
+  }
 });

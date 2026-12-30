@@ -1,4 +1,4 @@
-//! Synthetic model ingress. No provider secrets or outbound network calls.
+//! Scoped model ingress. Outbound calls require an explicit operator binding.
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub struct ModelService<C> {
     pub(crate) keys: KeyService<C>,
     pub(crate) installed: Installed,
+    pub(crate) upstreams: Option<crate::upstream::Bindings>,
     catalog: Catalog,
     rates: Mutex<HashMap<String, (u64, u32)>>,
     rpm: u32,
@@ -71,6 +72,7 @@ impl<C: Clock + Send + Sync + 'static> ModelService<C> {
         Self {
             keys,
             installed,
+            upstreams: None,
             catalog,
             rates: Mutex::default(),
             rpm,
@@ -79,8 +81,11 @@ impl<C: Clock + Send + Sync + 'static> ModelService<C> {
         }
     }
     pub fn routes(self: Arc<Self>) -> Router {
-        Router::new()
-            .route("/v1/models", get(models::<C>))
+        let mut router = Router::new().route("/v1/models", get(models::<C>));
+        if self.upstreams.is_some() {
+            router = router.route("/v1/responses", post(responses::<C>));
+        }
+        router
             .route("/v1/chat/completions", post(chat::<C>))
             .layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES))
             .with_state(self)
@@ -159,6 +164,28 @@ async fn chat<C: Clock + Send + Sync + 'static>(
         Ok(p) => p,
         Err(e) => return Ok(e.into_response()),
     };
+    infer(service, headers, delegated, body.len(), payload, false).await
+}
+
+async fn responses<C: Clock + Send + Sync + 'static>(
+    State(service): State<Arc<ModelService<C>>>,
+    headers: HeaderMap,
+    delegated: Option<axum::Extension<ExecutionContext>>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let payload = gateway_llm::responses::validate(&body)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid_response_request"))?;
+    infer(service, headers, delegated, body.len(), payload, true).await
+}
+
+async fn infer<C: Clock + Send + Sync + 'static>(
+    service: Arc<ModelService<C>>,
+    headers: HeaderMap,
+    delegated: Option<axum::Extension<ExecutionContext>>,
+    size: usize,
+    payload: serde_json::Value,
+    responses: bool,
+) -> Result<Response, ApiError> {
     let alias = payload["model"].as_str().ok_or(FORBIDDEN)?;
     let stream = payload["stream"].as_bool().unwrap_or(false);
     let snapshot = service.current()?;
@@ -187,7 +214,7 @@ async fn chat<C: Clock + Send + Sync + 'static>(
         targets,
         &service.catalog,
         stream,
-        body.len(),
+        size,
         request.as_u128() as u64,
     )
     .map_err(|_| ApiError(StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability"))?;
@@ -204,11 +231,30 @@ async fn chat<C: Clock + Send + Sync + 'static>(
             .catalog
             .get(&(target.provider.clone(), target.model.clone()))
             .ok_or(UNAVAILABLE)?;
-        if caps.max_output_tokens < 200 {
+        let endpoint = match &service.upstreams {
+            Some(bindings) => Some(
+                bindings
+                    .resolve(&snapshot.revision.payload, target)
+                    .ok_or(UNAVAILABLE)?,
+            ),
+            None => None,
+        };
+        let (input, output) = endpoint
+            .as_ref()
+            .map(|e| e.ceilings())
+            .unwrap_or((1000, 200));
+        let output = if responses {
+            payload["max_output_tokens"]
+                .as_u64()
+                .map(|x| x as u32)
+                .unwrap_or(output)
+        } else {
+            output
+        };
+        if caps.max_output_tokens < output {
             return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, "output_limit"));
         }
         let attempt = Uuid::new_v4();
-        // The local synthetic model has a fixed upper bound of 1000 input and 200 output tokens.
         let hold = Hold {
             request,
             attempt,
@@ -221,7 +267,13 @@ async fn chat<C: Clock + Send + Sync + 'static>(
                 .map_err(|_| FORBIDDEN)?,
             rate: target.rate_id.clone(),
             estimate: ledger
-                .upper_bound(&target.rate_id, &target.provider, &target.model, 1000, 200)
+                .upper_bound(
+                    &target.rate_id,
+                    &target.provider,
+                    &target.model,
+                    input,
+                    output,
+                )
                 .await
                 .map_err(|_| UNAVAILABLE)?,
         };
@@ -232,6 +284,18 @@ async fn chat<C: Clock + Send + Sync + 'static>(
                 Error::Exhausted => ApiError(StatusCode::TOO_MANY_REQUESTS, "budget_exceeded"),
                 _ => UNAVAILABLE,
             })?;
+        if let Some(endpoint) = endpoint {
+            service.calls.fetch_add(1, Ordering::SeqCst);
+            let call = crate::upstream::Call {
+                endpoint,
+                ledger,
+                id,
+                payload,
+                responses,
+                output,
+            };
+            return Ok(call.run().await.unwrap_or_else(IntoResponse::into_response));
+        }
         if target.model == "offline" {
             // Local transport refused the connection before a byte was sent.
             ledger.release(id).await.map_err(|_| UNAVAILABLE)?;

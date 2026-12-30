@@ -1,6 +1,13 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).eq(["upstream"]) {
+        if gateway::upstream::start().is_err() {
+            eprintln!("Upstream gateway unavailable. Check local bindings and published revision.");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if std::env::var("CELESTIA_SYNTHETIC").as_deref() == Ok("1")
         && std::env::args().skip(1).eq(["serve"])
     {

@@ -1451,6 +1451,12 @@ paths:
                       properties:
                         id: *id001
                         state: *id004
+                        request_id: *id001
+                        attempt_id: *id001
+                        task_id: { type: [string, 'null'], format: uuid }
+                        input_uncached: { type: [string, 'null'] }
+                        input_cached: { type: [string, 'null'] }
+                        output_tokens: { type: [string, 'null'] }
                         estimate: *id004
                         posted: *id004
                         rate_id: *id004

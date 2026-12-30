@@ -62,7 +62,17 @@ impl Session<'_> {
             }
             ["usage"] => {
                 self.require(Audit)?;
-                "SELECT r.reservation_id AS id,r.state,r.estimate::text,r.rate_id,r.created_at,coalesce(sum(l.amount),0)::text AS posted,p.currency FROM celestia.reservations r LEFT JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id) JOIN celestia.price_versions p USING(org_id,project_id,rate_id) WHERE r.created_at>=to_timestamp($1) AND r.created_at<to_timestamp($2) GROUP BY r.org_id,r.project_id,r.reservation_id,p.currency"
+                "SELECT r.reservation_id AS id,r.request_id,r.attempt_id,r.task_id,r.state,
+                    r.estimate::text,r.rate_id,r.created_at,coalesce(sum(l.amount),0)::text AS posted,p.currency,
+                    max(u.input_uncached)::text AS input_uncached,max(u.input_cached)::text AS input_cached,
+                    max(u.output)::text AS output_tokens
+                 FROM celestia.reservations r
+                 LEFT JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
+                 LEFT JOIN celestia.usage_events u ON (u.org_id,u.project_id,u.reservation_id,u.event_id)=
+                    (r.org_id,r.project_id,r.reservation_id,l.entry_id) AND l.reason IS NULL
+                 JOIN celestia.price_versions p ON (p.org_id,p.project_id,p.rate_id)=(r.org_id,r.project_id,r.rate_id)
+                 WHERE r.created_at>=to_timestamp($1) AND r.created_at<to_timestamp($2)
+                 GROUP BY r.org_id,r.project_id,r.reservation_id,p.currency"
             }
             ["audit"] => {
                 self.require(Audit)?;

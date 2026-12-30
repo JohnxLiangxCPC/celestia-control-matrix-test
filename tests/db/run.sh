@@ -66,3 +66,4 @@ cargo test --locked -p gateway-control --test identity --test config --test quot
 cargo test --locked -p gateway --test models -- --ignored --nocapture
 cargo test --locked -p gateway --test tools -- --ignored --nocapture
 cargo test --locked -p gateway --test tasks -- --ignored --nocapture
+CELESTIA_TEST_SDK="${CELESTIA_TEST_SDK:-0}" cargo test --locked -p gateway --test upstream -- --ignored --nocapture

@@ -1,0 +1,156 @@
+//! One HTTP/1.1 exchange over a directly verified TLS connection.
+//! No redirects, proxy environment, caller-supplied headers or automatic retries.
+use super::{Binding, Error, Result};
+use axum::{
+    body::Body,
+    http::{HeaderValue, Request, Uri},
+};
+use hyper::{body::Incoming, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
+use tokio::net::TcpStream;
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{
+        self, RootCertStore,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    },
+};
+
+pub(crate) struct Endpoint {
+    pub(super) config: Binding,
+    uri: Uri,
+    tls: TlsConnector,
+    name: ServerName<'static>,
+    token: HeaderValue,
+}
+
+impl Endpoint {
+    pub(crate) fn ceilings(&self) -> (u32, u32) {
+        (self.config.input_ceiling, self.config.output_ceiling)
+    }
+    pub(super) fn load(config: Binding) -> Result<Self> {
+        let uri: Uri = config.origin.parse().map_err(|_| Error::Invalid)?;
+        if uri.scheme_str() != Some("https")
+            || uri.path() != "/"
+            || uri.query().is_some()
+            || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+            || config.origin.contains('#')
+            || !config.secret_ref.starts_with("vault://")
+            || config.input_ceiling == 0
+            || config.output_ceiling == 0
+            || !(1..=300).contains(&config.timeout_secs)
+        {
+            return Err(Error::Invalid);
+        }
+        let name = ServerName::try_from(uri.host().ok_or(Error::Invalid)?.to_owned())
+            .map_err(|_| Error::Invalid)?;
+        let mut roots = RootCertStore::empty();
+        let certs = CertificateDer::pem_file_iter(&config.ca_file).map_err(|_| Error::Invalid)?;
+        for cert in certs {
+            roots
+                .add(cert.map_err(|_| Error::Invalid)?)
+                .map_err(|_| Error::Invalid)?;
+        }
+        if roots.is_empty() {
+            return Err(Error::Invalid);
+        }
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::Invalid)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let credential = std::fs::read_to_string(&config.key_file).map_err(|_| Error::Invalid)?;
+        let secret = credential.trim_end_matches(['\r', '\n']);
+        if secret.is_empty() || secret.len() > 4096 || !secret.bytes().all(|c| c.is_ascii_graphic())
+        {
+            return Err(Error::Invalid);
+        }
+        let mut token =
+            HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| Error::Invalid)?;
+        token.set_sensitive(true);
+        Ok(Self {
+            config,
+            uri,
+            tls: TlsConnector::from(Arc::new(tls)),
+            name,
+            token,
+        })
+    }
+
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.config.timeout_secs)
+    }
+
+    pub async fn open(&self) -> Result<http1::SendRequest<Body>> {
+        let tcp = TcpStream::connect((
+            self.uri.host().ok_or(Error::Invalid)?,
+            self.uri.port_u16().unwrap_or(443),
+        ))
+        .await
+        .map_err(|_| Error::Offline)?;
+        let tls = self
+            .tls
+            .connect(self.name.clone(), tcp)
+            .await
+            .map_err(|_| Error::Offline)?;
+        let (send, connection) = http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|_| Error::Offline)?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(send)
+    }
+
+    pub async fn send(
+        &self,
+        mut socket: http1::SendRequest<Body>,
+        path: &'static str,
+        data: Value,
+    ) -> Result<Incoming> {
+        let stream = data["stream"] == true;
+        let request = Request::post(path)
+            .header("host", self.uri.authority().ok_or(Error::Invalid)?.as_str())
+            .header("authorization", self.token.clone())
+            .header("content-type", "application/json")
+            .header(
+                "accept",
+                if stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+            )
+            .header("connection", "close")
+            .body(Body::from(data.to_string()))
+            .map_err(|_| Error::Invalid)?;
+        let response = socket
+            .send_request(request)
+            .await
+            .map_err(|_| Error::BadReply)?;
+        if response.status() == 429 {
+            return Err(Error::Limited);
+        }
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.split(';').next())
+            .unwrap_or_default()
+            .trim();
+        if response.status() != 200
+            || !mime.eq_ignore_ascii_case(if stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            })
+        {
+            return Err(Error::BadReply);
+        }
+        Ok(response.into_body())
+    }
+}

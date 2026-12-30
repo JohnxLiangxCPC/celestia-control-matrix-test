@@ -93,7 +93,14 @@ function Costs({ view, items }: { view: View; items: Usage }) {
       })}
       <Grid
         page={page}
-        head={["Attempt time", "Rate", "State", "Estimate", "Posted"]}
+        head={[
+          "Attempt time",
+          "Rate",
+          "State",
+          "Estimate",
+          "Posted",
+          "Usage details",
+        ]}
         rows={items
           .sort((a, b) => b.created_at.localeCompare(a.created_at))
           .map((r) => [
@@ -102,6 +109,25 @@ function Costs({ view, items }: { view: View; items: Usage }) {
             r.state,
             r.estimate,
             r.posted + " " + r.currency,
+            r.attempt_id ? (
+              <details>
+                <summary>View attempt</summary>
+                <div>Request {r.request_id}</div>
+                <div>Attempt {r.attempt_id}</div>
+                {r.task_id && <div>Task {r.task_id}</div>}
+                {r.output_tokens == null ? (
+                  <div>Usage unavailable</div>
+                ) : (
+                  <>
+                    <div>Uncached input {r.input_uncached}</div>
+                    <div>Cached input {r.input_cached}</div>
+                    <div>Output (including reasoning) {r.output_tokens}</div>
+                  </>
+                )}
+              </details>
+            ) : (
+              "—"
+            ),
           ])}
       />
     </>

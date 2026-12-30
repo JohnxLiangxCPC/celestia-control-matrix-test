@@ -36,7 +36,12 @@ jobs:
             cargo test --locked -p "$app" --test smoke -- --list | grep -Fx 'startup_and_shutdown: test'
           done
       - run: cargo build --workspace --bins --locked
-      - run: bash tests/db/run.sh
+      - name: Install pinned OpenAI clients
+        run: python3 -m pip install openai-agents==0.30.0 openai==3.76.1
+      - name: Test PostgreSQL and native Responses agent loops
+        env:
+          CELESTIA_TEST_SDK: "1"
+        run: bash tests/db/run.sh
       - run: bash tests/e2e/review_pr.sh
   dashboard:
     runs-on: ubuntu-latest
