@@ -1459,6 +1459,8 @@ paths:
                         input_uncached: { type: [string, 'null'] }
                         input_cached: { type: [string, 'null'] }
                         output_tokens: { type: [string, 'null'] }
+                        hosted_tool: { type: [string, 'null'] }
+                        hosted_fee: { type: [string, 'null'] }
                         estimate: *id004
                         posted: *id004
                         rate_id: *id004

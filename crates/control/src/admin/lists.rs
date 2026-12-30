@@ -73,7 +73,7 @@ impl Session<'_> {
                     r.estimate::text,r.rate_id,r.created_at,
                     p.provider,p.model,k.prefix AS key_prefix,coalesce(sum(l.amount),0)::text AS posted,p.currency,
                     max(u.input_uncached)::text AS input_uncached,max(u.input_cached)::text AS input_cached,
-                    max(u.output)::text AS output_tokens
+                    max(u.output)::text AS output_tokens,max(u.hosted_tool) AS hosted_tool,max(u.hosted_fee)::text AS hosted_fee
                  FROM celestia.reservations r
                  LEFT JOIN celestia.api_keys k ON (k.org_id,k.project_id,k.key_id)=(r.org_id,r.project_id,r.key_id)
                  LEFT JOIN celestia.ledger_entries l ON (l.org_id,l.project_id,l.reservation_id)=(r.org_id,r.project_id,r.reservation_id)

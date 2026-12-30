@@ -229,6 +229,12 @@ function Costs({ view, items }: { view: View; items: Usage }) {
                 </div>
                 <div>Key prefix {r.key_prefix ?? "No key"}</div>
                 {r.task_id && <div>Task {r.task_id}</div>}
+                {r.hosted_tool && (
+                  <div>
+                    Included tool fee · {r.hosted_tool} · {r.hosted_fee}{" "}
+                    {r.currency}
+                  </div>
+                )}
                 {r.output_tokens == null ? (
                   <div>Usage unavailable</div>
                 ) : (

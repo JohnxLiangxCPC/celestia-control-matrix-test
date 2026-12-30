@@ -11,6 +11,10 @@ pub struct Amount(i128);
 
 impl Amount {
     pub const ZERO: Self = Self(0);
+    pub fn checked_add(self, other: Self) -> Option<Self> {
+        let atoms = self.0.checked_add(other.0)?;
+        (atoms.unsigned_abs() < LIMIT as u128).then_some(Self(atoms))
+    }
     pub fn checked_mul(self, count: u64) -> Option<Self> {
         let atoms = self.0.checked_mul(i128::from(count))?;
         (atoms.unsigned_abs() < LIMIT as u128).then_some(Self(atoms))

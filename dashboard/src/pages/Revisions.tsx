@@ -30,6 +30,37 @@ function Editor({ draft, revision, view }: { view: View } & Current) {
   return (
     <>
       <label>
+        Load local draft
+        <input
+          type="file"
+          accept=".json,application/json"
+          onChange={async (e) => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
+            if (!file) return;
+            mark("");
+            try {
+              if (file.size > 256 * 1024) throw Error();
+              const imported = JSON.parse(await file.text());
+              if (
+                imported?.scope?.org_id !== path.org ||
+                imported.scope.project_id !== path.project ||
+                !Array.isArray(imported.tools) ||
+                !Array.isArray(imported.policies) ||
+                !imported.routes ||
+                !imported.providers ||
+                !Array.isArray(imported.nodes)
+              )
+                throw Error();
+              set(JSON.stringify(imported, null, 2));
+              show("Local draft loaded. Review changes before validation.");
+            } catch {
+              show("Choose a draft JSON file for this project up to 256 KiB.");
+            }
+          }}
+        />
+      </label>
+      <label>
         Draft JSON
         <textarea
           rows={9}

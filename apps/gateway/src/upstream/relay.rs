@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub(super) const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Call {
+    pub hosted: Option<super::hosted::Tool>,
     pub remote: Option<super::remote::Remote>,
     pub context: gateway_runtime::ports::ExecutionContext,
     pub endpoint: Arc<Endpoint>,
@@ -67,14 +68,14 @@ impl Drop for Receipt {
     }
 }
 impl Receipt {
-    async fn post(&mut self, usage: TokenUsage) -> Result<()> {
+    async fn post(&mut self, usage: TokenUsage, kind: Option<&str>) -> Result<()> {
         if let Some(t) = &mut self.trace {
             t.first_output();
             t.mark("model.receiving");
         }
         let result = self
             .ledger
-            .settle(self.id, Uuid::new_v4(), &usage)
+            .settle_tool(self.id, Uuid::new_v4(), &usage, kind)
             .await
             .map_err(|_| Error::Store)?;
         if !matches!(result, Posting::Posted(_)) {
@@ -118,6 +119,10 @@ impl Call {
         };
         let mut data = self.payload;
         let alias = data["model"].clone();
+        if self.hosted.is_some() {
+            data["max_tool_calls"] = json!(1);
+            data["parallel_tool_calls"] = json!(false);
+        }
         let stream = data["stream"] == true;
         let background = self.responses && data["background"] == true;
         let store = self.responses && data["store"] == true;
@@ -198,7 +203,14 @@ impl Call {
                 return Ok(reply);
             }
             let mut reference = None;
-            let usage = if let Some(remote) = self.remote {
+            let mut billed = None;
+            let usage = if let Some(tool) = &self.hosted {
+                let (usage, used) = tool.receipt(&value)?;
+                if used {
+                    billed = Some(tool.kind.as_str());
+                }
+                usage
+            } else if let Some(remote) = self.remote {
                 let (usage, stored) = remote.receipt(&endpoint, &value)?;
                 reference = Some(stored);
                 usage
@@ -214,7 +226,7 @@ impl Call {
                 tokens(&value["usage"])?
             };
             value["model"] = alias.clone();
-            receipt.post(usage).await?;
+            receipt.post(usage, billed).await?;
             if reference.is_some() {
                 // Provider tools remain approval-gated. Do not create a usable handle for flagged arguments.
                 for item in value["output"].as_array().ok_or(Error::BadReply)? {
@@ -257,7 +269,7 @@ impl Call {
                 v=timeout_at(deadline,pump(incoming,&alias,&tx,self.responses,store,&mut receipt.trace,translation))=>v,
             };
             if let Ok(Ok((usage, terminal, stored))) = result
-                && receipt.post(usage).await.is_ok()
+                && receipt.post(usage, None).await.is_ok()
             {
                 if let Some(stored) = stored
                     && stored

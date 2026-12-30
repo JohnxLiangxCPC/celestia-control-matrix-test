@@ -2,6 +2,7 @@
 pub(crate) mod background;
 mod health;
 pub(crate) mod history;
+pub(crate) mod hosted;
 mod relay;
 pub(crate) mod remote;
 pub(crate) mod telemetry;
@@ -45,6 +46,8 @@ struct Binding {
     timeout_secs: u64,
     storage_deployment: Option<Uuid>,
     required_alias: Option<String>,
+    #[serde(default)]
+    hosted: hosted::Capabilities,
     #[serde(default)]
     reviewed_reads: Vec<remote::Read>,
 }
@@ -167,7 +170,19 @@ pub async fn router<C: Clock + Send + Sync + 'static>(
         org: cfg.org,
         project: cfg.project,
     };
-    let tools = remote::registered(&cfg.bindings)?;
+    let mut tools = remote::registered(&cfg.bindings)?;
+    if cfg.bindings.iter().any(|b| b.hosted.enabled()) {
+        if cfg.bindings.iter().any(|b| {
+            b.hosted.enabled() && (!b.hosted.owned(cfg.project) || b.adapter != "openai_compatible")
+        }) {
+            return Err("invalid hosted owner");
+        }
+        tools.push(gateway_runtime::ports::registry::Binding {
+            name: "hosted".into(),
+            backend: "hosted".into(),
+            version: "hosted-v1".into(),
+        });
+    }
     let node = Node {
         id: cfg.node.clone(),
         scope: gateway_runtime::ports::Scope {

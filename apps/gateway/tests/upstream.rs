@@ -73,6 +73,15 @@ async fn authenticated_provider() {
         .routes
         .insert("economy".into(), vec![regular, discounted]);
     draft.policies[0].allow.push("model:economy".into());
+    for kind in ["web_search", "file_search", "code_interpreter"] {
+        let name = format!("hosted__{kind}");
+        draft.policies[0].allow.push(format!("tool:{name}"));
+        draft.tools.push(gateway_runtime::ports::registry::Binding {
+            name,
+            backend: "hosted".into(),
+            version: "hosted-v1".into(),
+        });
+    }
     let node = Node {
         id: "direct".into(),
         scope: draft.scope.clone(),
@@ -82,14 +91,14 @@ async fn authenticated_provider() {
             "gemini".into(),
         ]
         .into(),
-        bindings: [gateway_mcp::catalog::VERSION.into()].into(),
+        bindings: [gateway_mcp::catalog::VERSION.into(), "hosted-v1".into()].into(),
     };
     let registry = Registry {
         pool: pool.clone(),
         tenant: scope,
         inventory: Inventory {
             nodes: [("direct".into(), node)].into(),
-            backends: ["github".into()].into(),
+            backends: ["github".into(), "hosted".into()].into(),
             secrets: ["vault://test/mock".into()].into(),
             rates: [
                 ("local".into(), "discount".into(), "discount-v2".into()),
@@ -135,6 +144,9 @@ async fn authenticated_provider() {
                 "model:gemini".into(),
                 "model:review".into(),
                 "tool:github__read_pr".into(),
+                "tool:hosted__web_search".into(),
+                "tool:hosted__file_search".into(),
+                "tool:hosted__code_interpreter".into(),
             ],
             expires_ms: ((FEB + 300) * 1000) as i64,
             idempotency_key: format!("https-{expected}"),
@@ -196,6 +208,7 @@ async fn authenticated_provider() {
     other_binding["model"] = json!("interrupted");
     other_binding["rate_id"] = json!("interrupted-v2");
     let mut binding = binding;
+    binding["hosted"] = json!({"owner":scope.project,"web_search":true,"vector_stores":["vs_allowed"],"containers":["cntr_allowed"]});
     binding["storage_deployment"] = json!(scope.org);
     binding["reviewed_reads"] = json!([{"server_label":"github","server_url":"https://read.invalid/mcp","operation":"read_pr","parameters":{"type":"object","properties":{"number":{"type":"integer"}},"required":["number"],"additionalProperties":false}}]);
     let (send, mut events) = tokio::sync::mpsc::channel::<Value>(128);
@@ -268,9 +281,9 @@ async fn authenticated_provider() {
     .unwrap();
     assert!(clean);
     let expected = if std::env::var("CELESTIA_TEST_SDK").as_deref() == Ok("0") {
-        25_i64
-    } else {
         29_i64
+    } else {
+        33_i64
     };
     let totals:(i64,i64,i64,i64,String)=sqlx::query_as(
         "SELECT count(DISTINCT r.attempt_id),count(DISTINCT r.request_id),
@@ -285,7 +298,7 @@ async fn authenticated_provider() {
             expected + 7,
             expected,
             7,
-            format!("0.{:012}", 84_000_000 * expected - 42_000_000)
+            format!("0.{:012}", 84_000_000 * expected - 42_000_000 + 600_000_000)
         )
     );
     let posted:i64=sqlx::query_scalar(
@@ -295,7 +308,12 @@ async fn authenticated_provider() {
          WHERE r.key_id=$1 AND r.rate_id IN ('text-v2','interrupted-v2','anthropic-v2','gemini-v2') AND l.amount=0.000084
            AND u.input_uncached=8 AND u.input_cached=2 AND u.output=3")
         .bind(issue.id).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!(posted, expected - 1);
+    assert_eq!(posted, expected - 4);
+    let tools:i64=sqlx::query_scalar("SELECT count(DISTINCT u.hosted_tool)
+        FROM celestia.reservations r JOIN celestia.usage_events u USING(org_id,project_id,reservation_id)
+        JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id) WHERE r.key_id=$1
+        AND r.estimate=0.00948 AND u.hosted_fee=0.0002 AND l.amount=0.000284").bind(issue.id).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(tools, 3);
     let cheaper:i64=sqlx::query_scalar("SELECT count(*) FROM celestia.reservations r JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
         WHERE r.key_id=$1 AND r.rate_id='discount-v2' AND r.estimate=0.00464 AND l.amount=0.000042").bind(issue.id).fetch_one(&mut *tx).await.unwrap();
     assert_eq!(cheaper, 1);

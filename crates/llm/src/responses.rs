@@ -112,7 +112,42 @@ pub fn remote(data: &Value) -> Option<&Value> {
     (tool["type"] == "mcp").then_some(tool)
 }
 
+pub fn hosted(data: &Value) -> Option<&Value> {
+    let tool = &data["tools"][0];
+    matches!(
+        tool["type"].as_str(),
+        Some("web_search" | "file_search" | "code_interpreter")
+    )
+    .then_some(tool)
+}
 fn declaration(data: &Value) -> Result<()> {
+    if let Some(tool) = hosted(data) {
+        require(
+            data["tools"].as_array().is_some_and(|v| v.len() == 1)
+                && data["stream"] != true
+                && data["store"] != true
+                && data["background"] != true
+                && data.get("previous_response_id").is_none()
+                && data.get("tool_choice").is_none()
+                && data.get("parallel_tool_calls").is_none_or(|v| v == false),
+        )?;
+        return match tool["type"].as_str() {
+            Some("web_search") => fields(tool, &["type"]),
+            Some("file_search") => {
+                fields(tool, &["type", "vector_store_ids"])?;
+                require(
+                    tool["vector_store_ids"]
+                        .as_array()
+                        .is_some_and(|v| v.len() == 1 && named(&v[0])),
+                )
+            }
+            Some("code_interpreter") => {
+                fields(tool, &["type", "container"])?;
+                require(named(&tool["container"]) && tool["container"] != "auto")
+            }
+            _ => Err(Invalid),
+        };
+    }
     if let Some(t) = remote(data) {
         fields(
             t,

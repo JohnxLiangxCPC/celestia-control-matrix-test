@@ -290,7 +290,29 @@ class Origin(BaseHTTPRequestHandler):
                 value["usage"]["input_tokens_details"]["cached_tokens"] = 12
             elif data["input"] == "bad-output":
                 value["usage"]["output_tokens_details"]["reasoning_tokens"] = 4
-            if (data.get("tools") or [{}])[0].get("type") == "mcp":
+            selected = (data.get("tools") or [{}])[0].get("type")
+            if selected in ("web_search", "file_search", "code_interpreter"):
+                assert (
+                    data["max_tool_calls"] == 1 and data["parallel_tool_calls"] is False
+                )
+                if data["input"] != "unused":
+                    item = dict(
+                        type=selected + "_call", status="completed", id="item_test"
+                    )
+                    if selected == "code_interpreter":
+                        item["container_id"] = "cntr_allowed"
+                    if selected == "web_search":
+                        value["output"][0]["content"][0]["annotations"] = [
+                            dict(
+                                type="url_citation",
+                                url="https://docs.invalid/",
+                                title="Test",
+                                start_index=0,
+                                end_index=4,
+                            )
+                        ]
+                    value["output"].insert(0, item)
+            elif selected == "mcp":
                 assert data["tools"][0]["require_approval"] == "always"
                 assert data["tools"][0]["server_url"] == "https://read.invalid/mcp"
                 meta = dict(
@@ -862,4 +884,26 @@ with TemporaryDirectory() as tmp:
         request(large, 403, "/responses", client["limited"])
         request(dict(priced, tier="premium"), 400, "/responses", client["limited"])
         assert len(calls) == before
+        web = dict(type="web_search")
+        files = dict(type="file_search", vector_store_ids=["vs_allowed"])
+        code = dict(type="code_interpreter", container="cntr_allowed")
+        before = len(calls)
+        for bad in [
+            dict(files, vector_store_ids=["vs_unknown"]),
+            dict(code, container="cntr_unknown"),
+        ]:
+            request(dict(basic, tools=[bad]), 503, "/responses")
+        request(dict(basic, tools=[dict(code, container="auto")]), 400, "/responses")
+        request(dict(basic, tools=[web], stream=True), 400, "/responses")
+        request(dict(basic, tools=[files]), 403, "/responses", client["second"])
+        assert len(calls) == before
+        for tool in (web, files, code):
+            answer = json.loads(request(dict(basic, tools=[tool]), 200, "/responses"))
+            assert answer["output"][0]["type"] == tool["type"] + "_call"
+            if tool == web:
+                assert (
+                    answer["output"][1]["content"][0]["annotations"][0]["title"]
+                    == "Test"
+                )
+        request(dict(basic, tools=[web], input="unused"), 200, "/responses")
         server.shutdown()

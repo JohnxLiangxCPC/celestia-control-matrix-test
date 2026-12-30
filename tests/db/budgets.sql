@@ -27,3 +27,6 @@ INSERT INTO price_versions
 INSERT INTO price_versions
  SELECT org_id,project_id,'discount-v2','local','discount','USD','2026-02-01','2026-03-01',
         0.000002,0.000001,0.000008 FROM projects;
+INSERT INTO hosted_tool_prices(org_id,project_id,rate_id,kind,unit_price)
+ SELECT org_id,project_id,'text-v2',kind,0.0002 FROM projects
+ CROSS JOIN (VALUES ('web_search'),('file_search'),('code_interpreter')) AS m(kind);

@@ -354,6 +354,17 @@ async fn infer<C: Clock + Send + Sync + 'static>(
     {
         return Err(FORBIDDEN);
     }
+    let hosted = crate::upstream::hosted::Tool::parse(&payload);
+    if let Some(tool) = &hosted
+        && (!tool.allowed(&context, &snapshot.revision.payload)
+            || service
+                .keys
+                .authorize(token(&headers)?, "tool", &tool.name())
+                .await
+                .is_err())
+    {
+        return Err(FORBIDDEN);
+    }
     let eligible: Vec<_>;
     let targets = if let Some(bindings) = &service.upstreams {
         let currency = bindings.lowest_hold.get(alias);
@@ -394,6 +405,21 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                     Err(e) => return Err(e),
                 }
             }
+            let fee = if let Some(tool) = &hosted {
+                if !tool.matches(&e) {
+                    continue;
+                }
+                let Some(amount) = ledger
+                    .tool_price(&t.rate_id, &tool.kind)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?
+                else {
+                    continue;
+                };
+                amount
+            } else {
+                gateway_control::quota::Amount::ZERO
+            };
             let cost = if let Some(currency) = currency {
                 let Some(quote) = ledger
                     .active_bound(t, currency, now, input, output)
@@ -402,7 +428,7 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                 else {
                     continue;
                 };
-                quote
+                quote.checked_add(fee).ok_or(UNAVAILABLE)?
             } else {
                 gateway_control::quota::Amount::ZERO
             };
@@ -483,6 +509,15 @@ async fn infer<C: Clock + Send + Sync + 'static>(
             t.mark("model.routing");
         }
         let attempt = Uuid::new_v4();
+        let fee = if let Some(tool) = &hosted {
+            ledger
+                .tool_price(&target.rate_id, &tool.kind)
+                .await
+                .map_err(|_| UNAVAILABLE)?
+                .ok_or(UNAVAILABLE)?
+        } else {
+            gateway_control::quota::Amount::ZERO
+        };
         let hold = Hold {
             request,
             attempt,
@@ -498,7 +533,9 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                     output,
                 )
                 .await
-                .map_err(|_| UNAVAILABLE)?,
+                .map_err(|_| UNAVAILABLE)?
+                .checked_add(fee)
+                .ok_or(UNAVAILABLE)?,
         };
         let id = ledger
             .reserve(&hold, (service.keys.clock.now_ms() / 1000) as i64)
@@ -513,6 +550,7 @@ async fn infer<C: Clock + Send + Sync + 'static>(
                 t.mark("model.reservation");
             }
             let call = crate::upstream::Call {
+                hosted,
                 remote,
                 context,
                 trace,

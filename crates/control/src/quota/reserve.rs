@@ -242,3 +242,19 @@ impl Ledger {
             .transpose()
     }
 }
+
+impl Ledger {
+    pub async fn tool_price(&self, rate: &str, kind: &str) -> ResultDb<Option<Amount>> {
+        let mut tx = self.tenant.begin(&self.pool).await?;
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT unit_price::text FROM celestia.hosted_tool_prices WHERE rate_id=$1 AND kind=$2",
+        )
+        .bind(rate)
+        .bind(kind)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        raw.map(|v| v.parse().map_err(|_| Error::Invalid))
+            .transpose()
+    }
+}

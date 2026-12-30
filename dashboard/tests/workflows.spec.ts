@@ -58,6 +58,8 @@ async function login(page: Page, role: keyof typeof roles) {
                 attempt_id: id,
                 task_id: id,
                 input_uncached: "95",
+                hosted_tool: "web_search",
+                hosted_fee: "0.0002",
                 input_cached: "5",
                 output_tokens: "31",
                 posted: "0.003600000000",
@@ -180,6 +182,7 @@ test("auditor can inspect per-attempt token categories", async ({ page }) => {
   for (const label of [
     "Task " + id,
     "Cached input 5",
+    "Included tool fee · web_search · 0.0002 USD",
     "Uncached input 95",
     "Output (including reasoning) 31",
   ]) {
@@ -498,4 +501,42 @@ test("organization sessions use cookies and expire without storing credentials",
   await expect(
     page.getByText("Your session expired. Sign in again."),
   ).toBeVisible();
+});
+
+test("loading a local draft preserves review and never publishes automatically", async ({
+  page,
+}) => {
+  const writes = await login(page, "Owner");
+  await page.getByText("Revisions", { exact: true }).click();
+  const field = page.getByLabel("Load local draft");
+  const draft = {
+    scope: { org_id: id, project_id: id },
+    nodes: ["east"],
+    policies: [],
+    tools: [],
+    providers: {},
+    routes: {},
+    agents: [],
+    fallbacks: {},
+  };
+  const file = (payload: unknown) => ({
+    name: "draft.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(payload)),
+  });
+  await field.setInputFiles(
+    file({ ...draft, scope: { org_id: id, project_id: "another" } }),
+  );
+  await expect(page.getByText(/Choose a draft JSON file/)).toBeVisible();
+  await field.setInputFiles(file(draft));
+  await expect(page.getByText(/Local draft loaded/)).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Publish", exact: true }),
+  ).toHaveCount(0);
+  expect(writes).toEqual([]);
+  await page.getByText("Validate draft").click();
+  await expect(
+    page.getByRole("button", { name: "Publish", exact: true }),
+  ).toBeVisible();
+  expect(writes).toEqual(["validate"]);
 });

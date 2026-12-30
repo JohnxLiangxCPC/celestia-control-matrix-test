@@ -27,13 +27,23 @@ impl Ledger {
     }
 
     pub async fn settle(&self, id: Uuid, event: Uuid, usage: &TokenUsage) -> ResultDb<Posting> {
+        self.settle_tool(id, event, usage, None).await
+    }
+
+    pub async fn settle_tool(
+        &self,
+        id: Uuid,
+        event: Uuid,
+        usage: &TokenUsage,
+        tool: Option<&str>,
+    ) -> ResultDb<Posting> {
         let tokens = [usage.input_uncached, usage.input_cached, usage.output];
         if tokens.iter().any(|&x| x > i64::MAX as u64) {
             return Err(Error::Invalid);
         }
         let mut tx = self.tenant.begin(&self.pool).await?;
         let row = sqlx::query(
-            "SELECT state,windows FROM celestia.reservations
+            "SELECT state,windows,rate_id FROM celestia.reservations
             WHERE reservation_id=$1 FOR UPDATE",
         )
         .bind(id)
@@ -44,10 +54,15 @@ impl Ledger {
         if !matches!(state, "dispatched" | "pending" | "posted") {
             return Err(Error::Conflict);
         }
+        let fee = if let Some(kind) = tool {
+            sqlx::query_scalar::<_,String>("SELECT unit_price::text FROM celestia.hosted_tool_prices WHERE rate_id=$1 AND kind=$2").bind(row.try_get::<String,_>("rate_id")?).bind(kind).fetch_optional(&mut *tx).await?.ok_or(Error::Missing)?
+        } else {
+            "0".into()
+        };
         let inserted = sqlx::query(
             "INSERT INTO celestia.usage_events
-            (org_id,project_id,reservation_id,event_id,input_uncached,input_cached,output)
-            VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+            (org_id,project_id,reservation_id,event_id,input_uncached,input_cached,output,hosted_tool,hosted_fee)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::text::numeric) ON CONFLICT DO NOTHING",
         )
         .bind(self.tenant.org)
         .bind(self.tenant.project)
@@ -55,7 +70,7 @@ impl Ledger {
         .bind(event)
         .bind(tokens[0] as i64)
         .bind(tokens[1] as i64)
-        .bind(tokens[2] as i64)
+        .bind(tokens[2] as i64).bind(tool).bind(&fee)
         .execute(&mut *tx)
         .await?;
         if state == "posted" || inserted.rows_affected() == 0 {
@@ -64,9 +79,11 @@ impl Ledger {
                 JOIN celestia.ledger_entries l ON l.entry_id=u.event_id AND l.reservation_id=u.reservation_id
                 JOIN celestia.usage_events incoming ON incoming.event_id=$2 AND incoming.reservation_id=$1
                 WHERE u.reservation_id=$1 AND l.reason IS NULL AND
+                u.hosted_tool IS NOT DISTINCT FROM $6 AND incoming.hosted_tool IS NOT DISTINCT FROM $6
+                AND u.hosted_fee=$7::text::numeric AND incoming.hosted_fee=$7::text::numeric AND
                 (u.input_uncached,u.input_cached,u.output)=($3,$4,$5) AND
                 (incoming.input_uncached,incoming.input_cached,incoming.output)=($3,$4,$5))")
-                .bind(id).bind(event).bind(tokens[0] as i64).bind(tokens[1] as i64).bind(tokens[2] as i64)
+                .bind(id).bind(event).bind(tokens[0] as i64).bind(tokens[1] as i64).bind(tokens[2] as i64).bind(tool).bind(&fee)
                 .fetch_one(&mut *tx).await?;
             if !identical {
                 self.notify(&mut tx, id, "usage.conflict", event).await?;
@@ -82,7 +99,7 @@ impl Ledger {
         let amount:String=sqlx::query_scalar("INSERT INTO celestia.ledger_entries
             (org_id,project_id,reservation_id,entry_id,amount,currency)
             SELECT r.org_id,r.project_id,r.reservation_id,u.event_id,
-              p.input_price*u.input_uncached+p.cached_price*u.input_cached+p.output_price*u.output,p.currency
+              p.input_price*u.input_uncached+p.cached_price*u.input_cached+p.output_price*u.output+u.hosted_fee,p.currency
             FROM celestia.reservations r JOIN celestia.price_versions p USING(org_id,project_id,rate_id)
             JOIN celestia.usage_events u USING(org_id,project_id,reservation_id)
             WHERE r.reservation_id=$1 AND u.event_id=$2 RETURNING amount::text")

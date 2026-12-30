@@ -1,6 +1,13 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).eq(["check-import"]) {
+        if let Err(reason) = gateway::imports::check() {
+            eprintln!("Draft rejected ({reason})");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if std::env::args().skip(1).eq(["oidc"]) {
         if gateway::oidc::start().is_err() {
             eprintln!("OIDC management unavailable.");
