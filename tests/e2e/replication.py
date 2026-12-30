@@ -44,6 +44,24 @@ def compare(replica):
     kid = str(uuid.UUID(grant["id"]))
     try:
         name = request("/v1/models", key, port=model)["data"][0]["id"]
+        marker = "sk-" + "x" * 32
+        blocked = "SELECT COUNT(*) FROM celestia.audit_events WHERE action='input.blocked' AND changes::jsonb=jsonb_build_object('rule','credential')"
+        before = int(db(blocked))
+        request(
+            "/v1/chat/completions",
+            key,
+            dict(CHAT, messages=[dict(role="user", content=marker)]),
+            403,
+            port=model,
+        )
+        request(
+            "/mcp/github",
+            key,
+            dict(TOOL, params=dict(TOOL["params"], arguments={"pr": marker})),
+            403,
+            port=tools,
+        )
+        assert int(db(blocked)) == before + 2
         usage = request("/v1/chat/completions", key, CHAT, port=model)["usage"][
             "total_tokens"
         ]

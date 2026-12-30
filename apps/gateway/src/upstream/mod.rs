@@ -70,6 +70,7 @@ pub(crate) enum Error {
     TimedOut,
     Store,
     Consumed,
+    InputBlocked,
 }
 fn native() -> String {
     "openai_compatible".into()
@@ -78,6 +79,7 @@ type Result<T> = std::result::Result<T, Error>;
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let (status, code) = match self {
+            Self::InputBlocked => (StatusCode::FORBIDDEN, "input_blocked"),
             Self::Consumed => (StatusCode::CONFLICT, "approval_consumed"),
             Self::Invalid => (StatusCode::UNPROCESSABLE_ENTITY, "unsupported_capability"),
             Self::Offline => (StatusCode::SERVICE_UNAVAILABLE, "no_safe_route"),

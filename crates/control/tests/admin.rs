@@ -168,6 +168,14 @@ async fn management_round_trip() {
     assert!(replay["key"].is_null());
     let keylist = client.call("GET", "keys", Value::Null, None, 200).await;
     assert!(!keylist.to_string().contains("verifier"));
+    let key = keylist["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["id"] == created["id"])
+        .unwrap();
+    assert!(key["server_time"].as_str().unwrap() < key["expires_at"].as_str().unwrap());
+
     assert!(
         !keylist
             .to_string()
@@ -465,6 +473,43 @@ async fn review_pending() {
             .await
             .unwrap();
     }
+    ledger
+        .adjust(
+            assigned,
+            Uuid::new_v4(),
+            scope.org,
+            "-0.000001".parse().unwrap(),
+            "correct one token",
+        )
+        .await
+        .unwrap();
+    let mut cursor = 0;
+    let mut found = 0;
+    loop {
+        let page = auditor
+            .call(
+                "GET",
+                &format!("usage?limit=50&cursor={cursor}"),
+                Value::Null,
+                None,
+                200,
+            )
+            .await;
+        for row in page["data"].as_array().unwrap() {
+            if row["id"] == json!(assigned) {
+                assert_eq!(row["provider"], "local");
+                assert_eq!(row["model"], "mock-text");
+                assert_eq!(row["posted"], "0.000009000000");
+                assert!(row.get("key_prefix").unwrap().is_null());
+                found += 1;
+            }
+        }
+        let Some(next) = page["next_cursor"].as_i64() else {
+            break;
+        };
+        cursor = next;
+    }
+    assert_eq!(found, 1);
     client.call("PATCH", &path, edit, Some(2), 404).await;
     let after = client
         .call("GET", "reconciliations?filter=mine", Value::Null, None, 200)
@@ -475,5 +520,94 @@ async fn review_pending() {
             .unwrap()
             .iter()
             .any(|r| r["id"] == json!(assigned))
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn budget_warnings() {
+    use gateway_control::quota::{Ledger, reserve::Hold};
+    let (pool, tenant) = setup().await;
+    let ledger = Ledger {
+        pool: pool.clone(),
+        tenant,
+    };
+    let client = Client::new().await;
+    let list = "balances?since=1767225600&until=1772323200";
+    let before = client.call("GET", list, Value::Null, None, 200).await;
+    let windows = before["data"].as_array().unwrap();
+    assert_eq!(windows.len(), 2);
+    for window in windows {
+        assert_eq!(window["thresholds"], json!([80, 95]));
+        let path = format!("balances/{}/warnings", window["id"].as_str().unwrap());
+        let config = json!({"thresholds":[30,10],"confirm":true,"reason":"test alerts"});
+        client
+            .call(
+                "PATCH",
+                &path,
+                json!({"thresholds":[10,10],"confirm":true,"reason":"duplicate"}),
+                Some(1),
+                422,
+            )
+            .await;
+        client
+            .call("PATCH", &path, config.clone(), Some(1), 200)
+            .await;
+        client.call("PATCH", &path, config, Some(1), 412).await;
+    }
+    for (rate, at) in [("text-v1", 1769903999), ("text-v2", 1769904000)] {
+        for _ in 0..2 {
+            let hold = Hold {
+                request: Uuid::new_v4(),
+                attempt: Uuid::new_v4(),
+                key: None,
+                task: None,
+                rate: rate.into(),
+                estimate: "0.12".parse().unwrap(),
+            };
+            let id = ledger.reserve(&hold, at).await.unwrap();
+            ledger.release(id).await.unwrap();
+        }
+    }
+    let after = client.call("GET", list, Value::Null, None, 200).await;
+    for (initial, latest) in windows.iter().zip(after["data"].as_array().unwrap()) {
+        assert_eq!(latest["crossed"], json!([10]));
+        assert_eq!(latest["available"], initial["available"]);
+    }
+    let mut tx = tenant.begin(&pool).await.unwrap();
+    let count:i64=sqlx::query_scalar("SELECT count(*) FROM celestia.outbox WHERE kind='budget.threshold' AND payload->>'threshold'='10'").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn webhook_replay() {
+    let (pool, tenant) = setup().await;
+    let mut tx = tenant.begin(&pool).await.unwrap();
+    let event = Uuid::new_v4();
+    let delivery:Uuid=sqlx::query_scalar("WITH created AS (
+        INSERT INTO celestia.outbox(org_id,project_id,event_id,kind,payload) VALUES($1,$2,$3,'usage.conflict','{}')
+        RETURNING org_id,project_id,event_id)
+        INSERT INTO celestia.webhook_deliveries(org_id,project_id,event_id,sink,state,attempts,last_result)
+        SELECT org_id,project_id,event_id,$4,'failed',5,'http_503' FROM created RETURNING id")
+        .bind(tenant.org).bind(tenant.project).bind(event).bind(Uuid::new_v4()).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let client = Client::new().await;
+    let route = format!("deliveries/{delivery}/replay");
+    let change = json!({"confirm":true,"reason":"Receiver restored"});
+    let reply = client
+        .call("POST", &route, change.clone(), Some(1), 200)
+        .await;
+    assert_eq!(reply["event_id"], json!(event));
+    client.call("POST", &route, change, Some(1), 412).await;
+    let list = client
+        .call("GET", "deliveries", Value::Null, None, 200)
+        .await;
+    assert!(
+        list["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["event_id"] == json!(event) && v["state"] == "queued")
     );
 }

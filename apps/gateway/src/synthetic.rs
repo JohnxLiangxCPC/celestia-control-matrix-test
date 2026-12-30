@@ -179,6 +179,15 @@ async fn invoke_tool(
         message: &message,
     };
     let result = if req.method == "tools/call" {
+        if let Some(rule) =
+            gateway_runtime::input::inspect(&ctx.scope, &message["params"]["arguments"])
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?
+        {
+            gateway_control::identity::blocked(&models.keys.pool, &ctx, rule)
+                .await
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            return Err(Code::FORBIDDEN);
+        }
         tools
             .invoke(
                 &access,

@@ -23,7 +23,7 @@ pub(super) const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) struct Call {
     pub remote: Option<super::remote::Remote>,
-    pub principal: String,
+    pub context: gateway_runtime::ports::ExecutionContext,
     pub endpoint: Arc<Endpoint>,
     pub permit: super::health::Permit,
     pub trace: Option<Trace>,
@@ -185,7 +185,7 @@ impl Call {
                 let reply = super::background::create(
                     &receipt.ledger,
                     receipt.id,
-                    &self.principal,
+                    &self.context.principal_id,
                     alias.as_str().ok_or(Error::Invalid)?,
                     &endpoint,
                     value,
@@ -215,6 +215,25 @@ impl Call {
             };
             value["model"] = alias.clone();
             receipt.post(usage).await?;
+            if reference.is_some() {
+                // Provider tools remain approval-gated. Do not create a usable handle for flagged arguments.
+                for item in value["output"].as_array().ok_or(Error::BadReply)? {
+                    if item["type"] == "mcp_approval_request"
+                        && let Some(rule) =
+                            gateway_runtime::input::inspect(&self.context.scope, &item["arguments"])
+                                .map_err(|_| Error::Store)?
+                    {
+                        gateway_control::identity::blocked(
+                            &receipt.ledger.pool,
+                            &self.context,
+                            rule,
+                        )
+                        .await
+                        .map_err(|_| Error::Store)?;
+                        return Err(Error::InputBlocked);
+                    }
+                }
+            }
             if store {
                 match reference {
                     Some(stored) => stored,
@@ -223,7 +242,7 @@ impl Call {
                 .save(
                     &receipt.ledger,
                     receipt.id,
-                    &self.principal,
+                    &self.context.principal_id,
                     alias.as_str().ok_or(Error::Invalid)?,
                     &endpoint,
                 )
@@ -245,7 +264,7 @@ impl Call {
                         .save(
                             &receipt.ledger,
                             receipt.id,
-                            &self.principal,
+                            &self.context.principal_id,
                             alias.as_str().unwrap_or_default(),
                             &endpoint,
                         )

@@ -1,6 +1,7 @@
 //! Shared process lifecycle and service interfaces.
 
 mod health;
+pub mod input;
 pub mod shutdown;
 
 use std::{env, net::SocketAddr, process::ExitCode};

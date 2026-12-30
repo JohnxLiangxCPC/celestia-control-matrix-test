@@ -1,3 +1,5 @@
+import { Deliveries } from "./Deliveries";
+import { Budgets } from "./Budgets";
 import { useState } from "react";
 import { base, read, type Result } from "../api/client";
 import { Grid, Panel, collect, date, type View } from "../components/shared";
@@ -26,7 +28,76 @@ function sum(amounts: string[]) {
       .padEnd(2, "0")
   );
 }
+const dimensions = {
+  model: "Model",
+  provider: "Provider",
+  key_prefix: "Key prefix",
+  date: "Date (UTC)",
+};
+type Dimension = keyof typeof dimensions;
+function groupName(row: Usage[number], dimension: Dimension) {
+  if (dimension === "date")
+    return new Date(row.created_at).toISOString().slice(0, 10);
+  return row[dimension] ?? "No key";
+}
+
+function Breakdown({
+  items,
+  select,
+  dimension,
+}: {
+  items: Usage;
+  select: (currency: string, group: string) => void;
+  dimension: Dimension;
+}) {
+  const groups = new Map<string, Map<string, string[]>>();
+  for (const row of items) {
+    if (row.state !== "posted") continue;
+    const values = groups.get(row.currency) ?? new Map<string, string[]>();
+    const name = groupName(row, dimension);
+    const amounts = values.get(name) ?? [];
+    amounts.push(row.posted);
+    values.set(name, amounts);
+    groups.set(row.currency, values);
+  }
+  return (
+    <Grid
+      page="usage"
+      head={[
+        dimensions[dimension],
+        "Currency",
+        "Attempts",
+        "Net charges",
+        "Details",
+      ]}
+      rows={Array.from(groups).flatMap(([currency, values]) =>
+        Array.from(values)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([name, amounts]) => [
+            name,
+            currency,
+            String(amounts.length),
+            sum(amounts),
+            <button onClick={() => select(currency, name)}>
+              Inspect {name} · {currency}
+            </button>,
+          ]),
+      )}
+    />
+  );
+}
+
 function Costs({ view, items }: { view: View; items: Usage }) {
+  const [dimension, group] = useState<Dimension>("model");
+  const [filter, choose] = useState<{ currency: string; name: string }>();
+  const attempts = filter
+    ? items.filter(
+        (r) =>
+          r.state === "posted" &&
+          r.currency === filter.currency &&
+          groupName(r, dimension) === filter.name,
+      )
+    : items;
   const { page, range } = view;
   return (
     <>
@@ -95,6 +166,40 @@ function Costs({ view, items }: { view: View; items: Usage }) {
           </div>
         );
       })}
+      {page === "usage" && items.some((r) => r.state === "posted") && (
+        <>
+          <h3>Posted charges by {dimensions[dimension].toLowerCase()}</h3>
+          <label>
+            Group charges by
+            <select
+              value={dimension}
+              onChange={(e) => {
+                group(e.target.value as Dimension);
+                choose(undefined);
+              }}
+            >
+              {Object.entries(dimensions).map(([key, name]) => (
+                <option key={key} value={key}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <Breakdown
+            items={items}
+            dimension={dimension}
+            select={(currency, name) => choose({ currency, name })}
+          />
+          {filter && (
+            <p role="status">
+              Showing {filter.name} · {filter.currency}{" "}
+              <button onClick={() => choose(undefined)}>
+                Show all attempts
+              </button>
+            </p>
+          )}
+        </>
+      )}
       <Grid
         page={page}
         head={[
@@ -105,7 +210,8 @@ function Costs({ view, items }: { view: View; items: Usage }) {
           "Posted",
           "Usage details",
         ]}
-        rows={items
+        rows={attempts
+          .slice()
           .sort((a, b) => b.created_at.localeCompare(a.created_at))
           .map((r) => [
             date(r.created_at),
@@ -118,6 +224,10 @@ function Costs({ view, items }: { view: View; items: Usage }) {
                 <summary>View attempt</summary>
                 <div>Request {r.request_id}</div>
                 <div>Attempt {r.attempt_id}</div>
+                <div>
+                  Provider {r.provider} · Model {r.model}
+                </div>
+                <div>Key prefix {r.key_prefix ?? "No key"}</div>
                 {r.task_id && <div>Task {r.task_id}</div>}
                 {r.output_tokens == null ? (
                   <div>Usage unavailable</div>
@@ -223,74 +333,44 @@ export function Content(view: View) {
           >
             {(items) => <Costs items={items} view={view} />}
           </Panel>
-          {page === "overview" ? (
-            <Traces {...view} />
-          ) : (
-            <Panel
-              label="Project budget windows"
-              load={() =>
-                collect((cursor) =>
-                  read(api.GET(`${base}/balances`, query(cursor))),
-                )
-              }
-            >
-              {(items) => (
-                <Grid
-                  page={page}
-                  head={[
-                    "Start",
-                    "Currency",
-                    "Limit",
-                    "Spent",
-                    "Held",
-                    "Overspent",
-                  ]}
-                  rows={items.map((r) => [
-                    date(r.starts_at),
-                    r.currency,
-                    r.ceiling,
-                    r.spent,
-                    r.held,
-                    r.overage,
-                  ])}
-                />
-              )}
-            </Panel>
-          )}
+          {page === "overview" ? <Traces {...view} /> : <Budgets {...view} />}
         </>
       );
     case "traces":
       return <Traces {...view} />;
     case "audit":
       return (
-        <Panel
-          label="Events"
-          load={() =>
-            collect((cursor) => read(api.GET(`${base}/audit`, query(cursor))))
-          }
-        >
-          {(items) => (
-            <Grid
-              page={page}
-              head={[
-                "Time",
-                "Actor",
-                "Action",
-                "Resource",
-                "Reason",
-                "Details",
-              ]}
-              rows={items.map((r) => [
-                date(r.created_at),
-                r.actor,
-                r.action,
-                r.resource,
-                r.reason ?? "—",
-                JSON.stringify(r.changes),
-              ])}
-            />
-          )}
-        </Panel>
+        <>
+          <Deliveries {...view} />
+          <Panel
+            label="Events"
+            load={() =>
+              collect((cursor) => read(api.GET(`${base}/audit`, query(cursor))))
+            }
+          >
+            {(items) => (
+              <Grid
+                page={page}
+                head={[
+                  "Time",
+                  "Actor",
+                  "Action",
+                  "Resource",
+                  "Reason",
+                  "Details",
+                ]}
+                rows={items.map((r) => [
+                  date(r.created_at),
+                  r.actor,
+                  r.action,
+                  r.resource,
+                  r.reason ?? "—",
+                  JSON.stringify(r.changes),
+                ])}
+              />
+            )}
+          </Panel>
+        </>
       );
     default:
       return (

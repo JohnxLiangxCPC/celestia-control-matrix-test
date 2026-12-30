@@ -286,6 +286,14 @@ async fn infer<C: Clock + Send + Sync + 'static>(
         context = parent;
     }
     service.limit(&context.key_id)?;
+    if let Some(rule) =
+        gateway_runtime::input::inspect(&context.scope, &payload).map_err(|_| UNAVAILABLE)?
+    {
+        gateway_control::identity::blocked(&service.keys.pool, &context, rule)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        return Err(ApiError(StatusCode::FORBIDDEN, "input_blocked"));
+    }
     if let Some(t) = &mut trace {
         t.identify(&context.trace_id);
         t.mark("model.authorization");
@@ -506,7 +514,7 @@ async fn infer<C: Clock + Send + Sync + 'static>(
             }
             let call = crate::upstream::Call {
                 remote,
-                principal: context.principal_id,
+                context,
                 trace,
                 endpoint,
                 permit,

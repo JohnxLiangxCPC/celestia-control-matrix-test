@@ -48,7 +48,7 @@ async fn chat(State(s): State<Shared>, headers: HeaderMap, body: Bytes) -> Resul
         Err(err) => return Ok(err.into_response()),
     };
     let name = input["model"].as_str().ok_or(Code::BAD_REQUEST)?;
-    let ctx = s.authorize(&headers, "model", name).await?;
+    let ctx = s.authorize_input(&headers, "model", name, &input).await?;
     if name != "review" {
         return Err(Code::NOT_FOUND);
     }

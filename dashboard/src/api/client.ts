@@ -6,12 +6,13 @@ export type Result<T extends keyof operations> =
   operations[T]["responses"][200]["content"]["application/json"];
 export type Session = Result<"getProjectsProjectSession">;
 export type Permission = Session["permissions"][number];
-export function connect(token: string) {
+export function connect(token?: string) {
   return createClient<paths>({
     baseUrl: location.origin,
     cache: "no-store",
     redirect: "error",
-    headers: { Authorization: "Bearer " + token },
+    credentials: "same-origin",
+    headers: token ? { Authorization: "Bearer " + token } : undefined,
   });
 }
 export class Failure extends Error {

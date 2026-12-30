@@ -51,6 +51,56 @@ impl Session<'_> {
         }
         let confirmed = input["confirm"] == true;
         let post = method == Method::POST;
+        if post && let ["deliveries", id, "replay"] = parts {
+            self.require(Publish)?;
+            if !confirmed {
+                return Err(INVALID);
+            }
+            let id = uuid(id)?;
+            let mut tx = scope.begin(&registry.pool).await?;
+            let event:Uuid=sqlx::query_scalar("UPDATE celestia.webhook_deliveries SET state='queued',attempts=0,next_at=now(),version=version+1
+                WHERE id=$1 AND version=$2 AND state='failed' RETURNING event_id")
+                .bind(id).bind(version(headers)?).fetch_optional(&mut *tx).await?.ok_or(STALE)?;
+            sqlx::query("INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource,reason,changes)
+                VALUES($1,$2,$3,'webhook.replay',$4,$5,jsonb_build_object('event_id',$6::uuid))")
+                .bind(scope.org).bind(scope.project).bind(self.actor).bind(id).bind(reason).bind(event)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(json!({"event_id":event}));
+        }
+        if !post && let ["balances", id, "warnings"] = parts {
+            self.require(Budgets)?;
+            if !confirmed || input.as_object().is_none_or(|v| v.len() != 3) {
+                return Err(INVALID);
+            }
+            let id = uuid(id)?;
+            let mut thresholds: Vec<i16> =
+                serde_json::from_value(input["thresholds"].clone()).map_err(|_| INVALID)?;
+            thresholds.sort_unstable();
+            if thresholds.len() > 10
+                || thresholds.iter().any(|t| !(1..=100).contains(t))
+                || thresholds.windows(2).any(|w| w[0] == w[1])
+            {
+                return Err(INVALID);
+            }
+            let mut tx = scope.begin(&registry.pool).await?;
+            let updated: i64 = sqlx::query_scalar(
+                "UPDATE celestia.budget_windows SET thresholds=$1,warning_version=warning_version+1
+                WHERE window_id=$2 AND rank=1 AND warning_version=$3 RETURNING warning_version",
+            )
+            .bind(&thresholds)
+            .bind(id)
+            .bind(version(headers)?)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(STALE)?;
+            sqlx::query("INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource,reason,changes)
+                VALUES($1,$2,$3,'budget.warnings',$4,$5,jsonb_build_object('thresholds',$6::smallint[],'version',$7::bigint))")
+                .bind(scope.org).bind(scope.project).bind(self.actor).bind(id).bind(reason).bind(&thresholds).bind(updated)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            return Ok(json!({"version":updated}));
+        }
         if !post && let ["reconciliations", id] = parts {
             return self.assign(uuid(id)?, input, version(headers)?).await;
         }

@@ -119,6 +119,7 @@ paths:
               type: object
               properties:
                 credentials: *id001
+                input_rule: {enum: [credential, email, mobile, null]}
                 action: *id001
                 resource: *id001
               required:

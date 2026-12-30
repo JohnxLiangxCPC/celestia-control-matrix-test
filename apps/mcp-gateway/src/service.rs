@@ -20,7 +20,9 @@ async fn handle(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Code> {
-    let ctx = s.authorize(&headers, "tool", NAME).await?;
+    let ctx = s
+        .authorize_input(&headers, "tool", NAME, &body["params"]["arguments"])
+        .await?;
     let destination = "https://github.invalid/mcp".to_owned();
     let tools=Catalog::build(ctx.scope.clone(),ctx.policy_revision,&[destination.clone()].into(),vec![Tool{
  server:"github".into(),operation:"read_pr".into(),version:VERSION.into(),effect:Effect::Read,destination,

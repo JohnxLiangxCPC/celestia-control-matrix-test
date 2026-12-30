@@ -216,6 +216,7 @@ paths:
                         id: *id001
                         principal: *id001
                         prefix: *id004
+                        server_time: {type: string, format: date-time}
                         expires_at: *id004
                         revoked_at:
                           type:
@@ -226,6 +227,7 @@ paths:
                       - id
                       - principal
                       - prefix
+                      - server_time
                       - expires_at
                       - revoked_at
                       - version
@@ -1460,6 +1462,9 @@ paths:
                         estimate: *id004
                         posted: *id004
                         rate_id: *id004
+                        provider: *id004
+                        model: *id004
+                        key_prefix: {type: [string, 'null']}
                         created_at: *id004
                         currency: *id004
                       required:
@@ -1468,6 +1473,9 @@ paths:
                       - estimate
                       - posted
                       - rate_id
+                      - provider
+                      - model
+                      - key_prefix
                       - created_at
                       - currency
                   next_cursor:
@@ -1509,6 +1517,14 @@ paths:
                         ends_at: *id004
                         held: *id004
                         spent: *id004
+                        available: *id004
+                        thresholds: &thresholds
+                          type: array
+                          maxItems: 10
+                          uniqueItems: true
+                          items: { type: integer, minimum: 1, maximum: 100 }
+                        warning_version: { type: integer }
+                        crossed: { type: array, items: { type: integer } }
                         overage: *id004
                         currency: *id004
                         ceiling: *id004
@@ -1518,6 +1534,10 @@ paths:
                       - ends_at
                       - held
                       - spent
+                      - available
+                      - thresholds
+                      - warning_version
+                      - crossed
                       - overage
                       - currency
                       - ceiling
@@ -1826,4 +1846,99 @@ paths:
                   due_at: *id004
                   next_action: *reviewAction
                   version: { type: integer }
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/balances/{id}/warnings:
+    parameters:
+    - *reviewOrg
+    - *reviewProject
+    - { name: id, in: path, required: true, schema: *id001 }
+    patch:
+      operationId: setBudgetWarnings
+      parameters:
+      - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [thresholds, reason, confirm]
+              properties:
+                thresholds: *thresholds
+                reason: { type: string, minLength: 1, maxLength: 256 }
+                confirm: { const: true }
+      responses:
+        '200':
+          description: New alert configuration version
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version]
+                properties:
+                  version: { type: integer }
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/deliveries:
+    parameters:
+    - *reviewOrg
+    - *reviewProject
+    get:
+      operationId: listDeliveries
+      parameters: *id005
+      responses:
+        '200':
+          description: Scoped webhook attempts for events in this period
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  next_cursor: { type: [integer, 'null'] }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id,event_id,sink,state,attempts,version,last_result,next_at,kind]
+                      properties:
+                        id: *id001
+                        event_id: *id001
+                        sink: *id001
+                        state: { enum: [queued, sending, delivered, failed] }
+                        attempts: { type: integer }
+                        version: { type: integer }
+                        last_result: { type: [string, 'null'] }
+                        next_at: *id004
+                        kind: *id004
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/deliveries/{id}/replay:
+    parameters:
+    - *reviewOrg
+    - *reviewProject
+    - { name: id, in: path, required: true, schema: *id001 }
+    post:
+      operationId: replayDelivery
+      parameters:
+      - { name: If-Match, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, confirm]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 256 }
+                confirm: { const: true }
+      responses:
+        '200':
+          description: Queued under the original event ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id]
+                properties:
+                  event_id: *id001
         default: *id003

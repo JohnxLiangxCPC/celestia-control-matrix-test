@@ -10,6 +10,9 @@ const logo = (
     {brand}
   </strong>
 );
+const oidc = Boolean(
+  document.querySelector('meta[name="celestia-auth"][content="oidc"]'),
+);
 const current = () => location.hash.slice(1) || "overview";
 export function App() {
   const [user, set] = useState<Project>(),
@@ -30,6 +33,73 @@ export function App() {
       !user ? "Sign in" : page === "overview" ? undefined : name,
     );
   }, [user, name]);
+  useEffect(() => {
+    if (!oidc) return;
+    const controller = new AbortController();
+    let expiry: number | undefined;
+    async function restore() {
+      try {
+        const response = await fetch("/auth/session", {
+          cache: "no-store",
+          redirect: "error",
+          signal: controller.signal,
+        });
+        if (response.status === 401) return;
+        if (!response.ok) throw Error();
+        const { org, project, remaining } = await response.json();
+        const api = connect();
+        const path = { org, project };
+        const session = await read(
+          api.GET(`${base}/session`, { params: { path } }),
+        );
+        if (controller.signal.aborted) return;
+        set({ api, path, session });
+        expiry = window.setTimeout(() => {
+          set(undefined);
+          fail("Your session expired. Sign in again.");
+        }, remaining * 1000);
+      } catch {
+        if (!controller.signal.aborted)
+          fail("Could not restore access. Sign in again.");
+      }
+    }
+    void restore();
+    return () => {
+      controller.abort();
+      window.clearTimeout(expiry);
+    };
+  }, []);
+  async function logout() {
+    if (oidc) {
+      try {
+        const response = await fetch("/auth/logout", {
+          method: "POST",
+          redirect: "error",
+        });
+        if (!response.ok) throw Error();
+        location.replace("/");
+      } catch {
+        fail(
+          "Sign-out was not confirmed. Close this browser and contact your administrator.",
+        );
+      }
+    }
+    set(undefined);
+  }
+  if (!user && oidc)
+    return (
+      <main className="signin">
+        <section>
+          {logo}
+          <h1>Sign in</h1>
+          <p>Use your organization account to access this project.</p>
+          {error && <p role="alert">{error}</p>}
+          <a className="primary" href="/auth/login">
+            Sign in with your organization
+          </a>
+        </section>
+      </main>
+    );
   if (!user)
     return (
       <main className="signin">
@@ -114,7 +184,7 @@ export function App() {
             );
           })}
         </nav>
-        <button className="logout" onClick={() => set(undefined)}>
+        <button className="logout" onClick={logout}>
           <LogOut size={16} /> Sign out
         </button>
       </aside>

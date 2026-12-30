@@ -105,6 +105,16 @@ impl Replica {
         action: &str,
         resource: &str,
     ) -> std::result::Result<ExecutionContext, Code> {
+        self.authorize_input(headers, action, resource, &Value::Null)
+            .await
+    }
+    pub async fn authorize_input(
+        &self,
+        headers: &HeaderMap,
+        action: &str,
+        resource: &str,
+        input: &Value,
+    ) -> std::result::Result<ExecutionContext, Code> {
         if !self.healthy() {
             return Err(Code::SERVICE_UNAVAILABLE);
         }
@@ -117,9 +127,11 @@ impl Replica {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .ok_or(Code::UNAUTHORIZED)?;
+        let input_rule = crate::input::inspect(&snapshot.revision.payload.scope, input)
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
         let authorize = |revision: u64| {
             self.client.rpc(Method::POST,"/internal/v1/authorize",
-            json!({"credentials":credentials,"resource":resource,"action":action,"revision":revision}))
+            json!({"credentials":credentials,"resource":resource,"action":action,"revision":revision,"input_rule":input_rule}))
         };
         let response = match authorize(snapshot.revision.revision).await {
             // Only a definitive pre-dispatch policy mismatch is retryable.
@@ -136,6 +148,9 @@ impl Replica {
             }
             reply => reply?,
         };
+        if input_rule.is_some() {
+            return Err(Code::FORBIDDEN);
+        }
         let ctx: ExecutionContext =
             serde_json::from_value(response).map_err(|_| Code::SERVICE_UNAVAILABLE)?;
         if ctx.scope != snapshot.revision.payload.scope

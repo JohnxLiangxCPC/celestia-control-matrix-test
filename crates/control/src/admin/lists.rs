@@ -52,7 +52,11 @@ impl Session<'_> {
             }
             ["balances"] => {
                 self.require(Audit)?;
-                "SELECT window_id AS id,starts_at,ends_at,ceiling::text,held::text,spent::text,currency,greatest(spent-ceiling,0)::text AS overage FROM celestia.budget_windows WHERE rank=1 AND starts_at<to_timestamp($2) AND ends_at>to_timestamp($1)"
+                "SELECT window_id AS id,starts_at,ends_at,ceiling::text,held::text,spent::text,currency,
+                    greatest(spent-ceiling,0)::text AS overage,(ceiling-spent-held)::text AS available,
+                    thresholds,warning_version,ARRAY(SELECT threshold FROM celestia.budget_warnings a
+                    WHERE a.window_id=b.window_id ORDER BY threshold) AS crossed
+                 FROM celestia.budget_windows b WHERE rank=1 AND starts_at<to_timestamp($2) AND ends_at>to_timestamp($1)"
             }
             ["members"] => {
                 self.require(Members)?;
@@ -61,21 +65,29 @@ impl Session<'_> {
             ["projects"] => "SELECT project_id AS id,name,version FROM celestia.projects",
             ["keys"] => {
                 self.require(Keys)?;
-                "SELECT key_id AS id,principal,prefix,expires_at,revoked_at,version FROM celestia.api_keys"
+                "SELECT key_id AS id,principal,prefix,expires_at,revoked_at,version,statement_timestamp() AS server_time FROM celestia.api_keys"
             }
             ["usage"] => {
                 self.require(Audit)?;
                 "SELECT r.reservation_id AS id,r.request_id,r.attempt_id,r.task_id,r.state,
-                    r.estimate::text,r.rate_id,r.created_at,coalesce(sum(l.amount),0)::text AS posted,p.currency,
+                    r.estimate::text,r.rate_id,r.created_at,
+                    p.provider,p.model,k.prefix AS key_prefix,coalesce(sum(l.amount),0)::text AS posted,p.currency,
                     max(u.input_uncached)::text AS input_uncached,max(u.input_cached)::text AS input_cached,
                     max(u.output)::text AS output_tokens
                  FROM celestia.reservations r
-                 LEFT JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
+                 LEFT JOIN celestia.api_keys k ON (k.org_id,k.project_id,k.key_id)=(r.org_id,r.project_id,r.key_id)
+                 LEFT JOIN celestia.ledger_entries l ON (l.org_id,l.project_id,l.reservation_id)=(r.org_id,r.project_id,r.reservation_id)
                  LEFT JOIN celestia.usage_events u ON (u.org_id,u.project_id,u.reservation_id,u.event_id)=
                     (r.org_id,r.project_id,r.reservation_id,l.entry_id) AND l.reason IS NULL
                  JOIN celestia.price_versions p ON (p.org_id,p.project_id,p.rate_id)=(r.org_id,r.project_id,r.rate_id)
                  WHERE r.created_at>=to_timestamp($1) AND r.created_at<to_timestamp($2)
-                 GROUP BY r.org_id,r.project_id,r.reservation_id,p.currency"
+                 GROUP BY r.org_id,r.project_id,r.reservation_id,p.currency,p.provider,p.model,k.prefix"
+            }
+            ["deliveries"] => {
+                self.require(Audit)?;
+                "SELECT d.id,d.event_id,d.sink,d.state,d.attempts,d.version,d.last_result,d.next_at,o.kind
+                 FROM celestia.webhook_deliveries d JOIN celestia.outbox o USING(org_id,project_id,event_id)
+                 WHERE o.created_at>=to_timestamp($1) AND o.created_at<to_timestamp($2)"
             }
             ["audit"] => {
                 self.require(Audit)?;

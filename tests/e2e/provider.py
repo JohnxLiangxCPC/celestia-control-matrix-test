@@ -1,6 +1,9 @@
 """A TLS origin plus a black-box API client. Both listeners stay on loopback."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import base64
+import hashlib
+from urllib.parse import parse_qs
 import asyncio
 import json
 import os
@@ -17,6 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 calls = []
 jobs = {}
 operations = []
+deliveries = []
 usage = {
     "prompt_tokens": 10,
     "prompt_tokens_details": {"cached_tokens": 2},
@@ -61,11 +65,84 @@ def reply(items=None):
     )
 
 
+def b64(payload):
+    return base64.urlsafe_b64encode(payload).decode().rstrip("=")
+
+
+def token_piece(values):
+    return b64(json.dumps(values, separators=(",", ":")).encode())
+
+
 class Origin(BaseHTTPRequestHandler):
+    signing = 0
+
+    def token(self):
+        body = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        assert body["client_secret"] == [secret] and body["client_id"] == ["client"]
+        assert body["redirect_uri"] == ["https://dashboard.invalid/auth/callback"]
+        kind, nonce, challenge = body["code"][0].split(".")
+        assert challenge == b64(
+            hashlib.sha256(body["code_verifier"][0].encode()).digest()
+        )
+        Origin.signing = int(kind == "rotate")
+        current = int(time.time())
+        claims = dict(
+            iss=f"https://127.0.0.1:{server.server_port}",
+            sub="missing" if kind == "unknown" else "developer",
+            aud="client",
+            iat=current - 5,
+            exp=current + (-1 if kind == "expired" else 180),
+            role="auditor",
+            nonce="fake" if kind == "wrongnonce" else nonce,
+        )
+        data = (
+            token_piece(dict(alg="RS256", kid="idp", typ="JWT"))
+            + "."
+            + token_piece(claims)
+        )
+        selected = 1 if kind == "signature" else Origin.signing
+        signature = subprocess.check_output(
+            ["openssl", "dgst", "-sha256", "-sign", signers[selected]],
+            input=data.encode(),
+        )
+        self.send_response(200)
+        self.send_json(dict(id_token=data + "." + b64(signature)))
+
     def log_message(self, *args):
         pass
 
     def do_GET(self):
+        if self.path == "/keys":
+            modulus = (
+                subprocess.check_output(
+                    [
+                        "openssl",
+                        "rsa",
+                        "-in",
+                        signers[Origin.signing],
+                        "-modulus",
+                        "-noout",
+                    ]
+                )
+                .decode()
+                .split("=")[1]
+            )
+            self.send_response(200)
+            self.send_json(
+                dict(
+                    keys=[
+                        dict(
+                            kty="RSA",
+                            use="sig",
+                            kid="idp",
+                            alg="RS256",
+                            n=b64(bytes.fromhex(modulus)),
+                            e="AQAB",
+                        )
+                    ]
+                )
+            )
+            return
         assert self.headers["Authorization"] == "Bearer " + secret
         assert self.path.startswith("/v1/responses/")
         response_id = self.path.split("/")[-1]
@@ -161,12 +238,23 @@ class Origin(BaseHTTPRequestHandler):
             self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
 
     def do_POST(self):
+        if self.path == "/token":
+            return self.token()
         if self.path == "/v1/messages" or self.path.startswith("/v1beta/"):
             return self.translated()
 
         assert self.headers["Authorization"] == "Bearer " + secret
         assert "X-Tenant" not in self.headers
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/events":
+            assert self.headers["Idempotency-Key"] == data["event_id"]
+            assert set(data) == {"event_id", "kind", "project_id", "reservation_id"}
+            if deliveries:
+                assert deliveries[0] == data
+            deliveries.append(data)
+            self.send_response(503 if len(deliveries) == 1 else 204)
+            self.end_headers()
+            return
         if self.path.endswith("/cancel"):
             assert not data
             response_id = self.path.split("/")[-2]
@@ -499,6 +587,13 @@ with TemporaryDirectory() as tmp:
         stderr=subprocess.DEVNULL,
         check=True,
     )
+    signers = [Path(tmp) / "idp1", Path(tmp) / "idp2"]
+    for path in signers:
+        subprocess.run(
+            ["openssl", "genrsa", "-out", path, "2048"],
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
     secret = secrets.token_hex(24)
     key.write_text(secret)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -528,6 +623,12 @@ with TemporaryDirectory() as tmp:
         chat = {"model": "review", "messages": [{"role": "user", "content": "hello"}]}
         request(chat, 401, key="invalid")
         request(dict(chat, model="forbidden"), 403)
+        assert len(deliveries) == 2
+        marker = "sk-" + "x" * 32
+        request(dict(chat, messages=[dict(role="user", content=marker)]), 403)
+        request(
+            dict(model="review", input="safe", instructions=marker), 403, "/responses"
+        )
         assert not calls
         assert json.loads(request(chat))["model"] == "review"
         assert request(dict(chat, stream=True)).endswith("[DONE]\n\n")

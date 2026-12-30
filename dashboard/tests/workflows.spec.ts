@@ -2,7 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 const id = "aaaaaaaa-0000-0000-0000-000000000000";
 const secret = "one-time-synthetic-marker";
 const roles = {
-  Owner: ["Keys", "Publish", "OwnTasks", "Use", "Drafts", "Audit"],
+  Owner: ["Budgets", "Keys", "Publish", "OwnTasks", "Use", "Drafts", "Audit"],
   Developer: ["Use", "OwnTasks"],
   Auditor: ["Audit"],
 };
@@ -51,6 +51,9 @@ async function login(page: Page, role: keyof typeof roles) {
         : path === "usage"
           ? [
               {
+                provider: "local",
+                model: "text",
+                key_prefix: "test-01",
                 request_id: id,
                 attempt_id: id,
                 task_id: id,
@@ -267,3 +270,232 @@ for (const role of ["Owner", "Auditor"] as const) {
     }
   });
 }
+
+test("owners can change alerts without changing the budget", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  let thresholds = [80, 95];
+  await page.route("**/balances/**/warnings", async (route) => {
+    const request = route.request();
+    expect(request.headers()["if-match"]).toBe('"1"');
+    thresholds = request.postDataJSON().thresholds;
+    await route.fulfill({ json: { version: 2 } });
+  });
+  await page.route("**/balances?*", (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          {
+            id,
+            starts_at: "2026-01-01",
+            ends_at: "2026-02-01",
+            currency: "USD",
+            ceiling: "100",
+            held: "10",
+            spent: "72",
+            available: "18",
+            overage: "0",
+            crossed: [80],
+            warning_version: 1,
+            thresholds,
+          },
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.getByRole("link", { name: "Budget & usage" }).click();
+  await expect(page.getByText(/reached 80% during/)).toBeVisible();
+  await page.getByText(/Edit alerts/).click();
+  const field = page.getByLabel("Thresholds (%)");
+  await field.fill("90,90");
+  await expect(page.getByText(/Choose distinct/)).toBeVisible();
+  await field.fill("95, 70");
+  await confirm(page, "Save thresholds");
+  await expect(page.getByText("Budget alerts saved.")).toBeVisible();
+  expect(thresholds).toEqual([70, 95]);
+});
+
+test("spend breakdown keeps exact currency totals and links back to attempts", async ({
+  page,
+}) => {
+  await login(page, "Auditor");
+  const row = {
+    id,
+    attempt_id: id,
+    state: "posted",
+    posted: "0.200000000001",
+    currency: "USD",
+    provider: "local",
+    model: "text",
+    key_prefix: null,
+    created_at: "2026-01-02T00:15:00+01:00",
+  };
+  await page.route("**/usage?*", (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          row,
+          { ...row, posted: "-0.000000000002", key_prefix: "test-key" },
+          { ...row, posted: "17.00", currency: "EUR" },
+          { ...row, state: "pending", posted: "0", estimate: "1" },
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.getByRole("link", { name: "Budget & usage" }).click();
+  const group = page.getByLabel("Group charges by");
+  await expect(
+    page.getByRole("cell", { name: "0.199999999999", exact: true }),
+  ).toBeVisible();
+  for (const [dimension, name] of [
+    ["provider", "local"],
+    ["date", "2026-01-01"],
+    ["key_prefix", "No key"],
+  ]) {
+    await group.selectOption(dimension);
+    await expect(
+      page.getByRole("button", { name: "Inspect " + name + " · EUR" }),
+    ).toBeVisible();
+  }
+  await page.getByRole("button", { name: "Inspect No key · USD" }).click();
+  await expect(page.getByText("View attempt")).toHaveCount(1);
+  await page.getByText("Show all attempts").click();
+  await expect(page.getByText("View attempt")).toHaveCount(4);
+});
+
+test("server-based key expiry filters include only active keys and keep rotation available", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  const key = {
+    id,
+    server_time: "2001-01-01T00:00:00Z",
+    expires_at: "2001-01-01T02:00:00Z",
+    prefix: "soon",
+    version: 1,
+    principal: id,
+    revoked_at: null,
+  };
+  await page.route("**/keys*", (route) =>
+    route.fulfill({
+      json: {
+        data: [
+          key,
+          { ...key, prefix: "later", expires_at: "2001-01-10T00:00:00Z" },
+          { ...key, prefix: "disabled", revoked_at: key.server_time },
+          { ...key, prefix: "past", expires_at: key.server_time },
+        ],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.getByText("Identity & keys").click();
+  await expect(
+    page.getByText(/1 active key expires within 7 days/),
+  ).toBeVisible();
+  await page.getByLabel("Expiry filter").selectOption("1");
+  await expect(page.getByText("Expires in 2 hr")).toBeVisible();
+  await expect(page.getByText(/disabled|later|past/)).toHaveCount(0);
+  await page.getByRole("button", { name: "Rotate" }).click();
+  await expect(page.getByRole("dialog")).toContainText("Replace soon");
+});
+test("failed webhook replay uses the original delivery version", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  let queued = false;
+  await page.route("**/deliveries**", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      expect(request.headers()["if-match"]).toBe('"3"');
+      expect(request.postDataJSON().reason).toBe("Planned change");
+      queued = true;
+      return route.fulfill({ json: { event_id: id } });
+    }
+    return route.fulfill({
+      json: {
+        data: [
+          {
+            id,
+            sink: id,
+            event_id: id,
+            kind: "usage.overrun",
+            version: 3,
+            state: queued ? "queued" : "failed",
+            attempts: 5,
+            last_result: "http_503",
+            next_at: "2026-01-01",
+          },
+        ],
+        next_cursor: null,
+      },
+    });
+  });
+  await page.getByText("Audit log", { exact: true }).click();
+  await expect(page.getByText("http_503")).toBeVisible();
+  await confirm(page, "Replay");
+  await expect(page.getByText("queued", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Replay" })).toHaveCount(0);
+});
+
+test("organization sessions use cookies and expire without storing credentials", async ({
+  page,
+}) => {
+  let logged = false;
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path === "/") {
+      const response = await route.fetch();
+      return route.fulfill({
+        response,
+        body: (await response.text()).replace(
+          "<head>",
+          '<head><meta name="celestia-auth" content="oidc">',
+        ),
+      });
+    }
+    if (path.startsWith("/auth/") || path.startsWith("/admin/")) {
+      expect(request.headers().authorization).toBeUndefined();
+      if (path === "/auth/session")
+        return logged
+          ? route.fulfill({ json: { org: id, project: id, remaining: 2 } })
+          : route.fulfill({ status: 401 });
+      if (path === "/auth/logout") {
+        logged = false;
+        return route.fulfill({ status: 204 });
+      }
+      if (path.endsWith("/session"))
+        return route.fulfill({
+          json: {
+            actor: id,
+            role: "Auditor",
+            permissions: ["Audit"],
+            name: "Review project",
+          },
+        });
+      return route.fulfill({ json: { data: [], next_cursor: null } });
+    }
+    return route.continue();
+  });
+  await page.goto("/");
+  const link = page.getByRole("link", {
+    name: "Sign in with your organization",
+  });
+  await expect(link).toHaveAttribute("href", "/auth/login");
+  await expect(page.getByLabel("Identity token")).toHaveCount(0);
+  logged = true;
+  await page.reload();
+  await page.getByText("Sign out").click();
+  await expect(link).toBeVisible();
+  expect(logged).toBe(false);
+  logged = true;
+  await page.reload();
+  await expect(page.getByText("Sign out")).toBeVisible();
+  await expect(
+    page.getByText("Your session expired. Sign in again."),
+  ).toBeVisible();
+});

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { base, read, Failure } from "../api/client";
 import {
   Confirm,
@@ -9,6 +9,12 @@ import {
   type View,
 } from "../components/shared";
 export function Access({ session, api, path, refresh, page }: View) {
+  const [horizon, filter] = useState(0);
+  const [tick, advance] = useState(() => performance.now());
+  useEffect(() => {
+    const timer = setInterval(() => advance(performance.now()), 15000);
+    return () => clearInterval(timer);
+  }, []);
   const [grant, set] = useState("model:review");
   const newKey = (reason: string, principal: string) => ({
     reason,
@@ -52,85 +58,146 @@ export function Access({ session, api, path, refresh, page }: View) {
       </section>
       <Panel
         label="Project keys"
-        load={() =>
-          collect((cursor) =>
-            read(
+        load={async () =>
+          collect(async (cursor) => {
+            const result = await read(
               api.GET(`${base}/keys`, { params: { path, query: { cursor } } }),
-            ),
-          )
+            );
+            const received = performance.now();
+            return {
+              ...result,
+              data: result.data.map((k) => ({ ...k, received })),
+            };
+          })
         }
       >
-        {(keys) => (
-          <Grid
-            page={page}
-            head={["Prefix", "Expires", "Status", "Actions"]}
-            rows={keys.map((k) => {
-              const p = { ...path, id: k.id },
-                header = { "If-Match": '"' + k.version + '"' },
-                active = !k.revoked_at && Date.parse(k.expires_at) > Date.now();
-              return [
-                k.prefix + "••••",
-                date(k.expires_at),
-                k.revoked_at ? "Revoked" : active ? "Active" : "Expired",
-                active && (
-                  <div className="row">
-                    <Confirm
-                      label="Rotate"
-                      impact={
-                        "Replace " +
-                        k.prefix +
-                        " immediately with grants " +
-                        grant +
-                        " for " +
-                        k.principal +
-                        "."
-                      }
-                      done={refresh}
-                      run={async (reason) =>
-                        (
-                          await read(
-                            api.POST(`${base}/keys/{id}/rotate`, {
-                              params: {
-                                path: p,
-                                header: {
-                                  ...header,
-                                  "Idempotency-Key": crypto.randomUUID(),
-                                },
-                              },
-                              body: {
-                                ...newKey(reason, k.principal),
-                                grace_ms: 0,
-                              },
-                            }),
-                          )
-                        ).key ?? undefined
-                      }
-                    />
-                    <Confirm
-                      label="Revoke"
-                      impact={
-                        "Immediately disable " +
-                        k.prefix +
-                        " for " +
-                        k.principal +
-                        "."
-                      }
-                      done={refresh}
-                      run={async (reason) => {
-                        await read(
-                          api.POST(`${base}/keys/{id}/revoke`, {
-                            params: { path: p, header },
-                            body: { reason, confirm: true },
-                          }),
-                        );
-                      }}
-                    />
-                  </div>
-                ),
-              ];
-            })}
-          />
-        )}
+        {(keys) => {
+          const timed = keys.map((k) => ({
+            ...k,
+            remaining:
+              Date.parse(k.expires_at) -
+              Date.parse(k.server_time) -
+              Math.max(0, tick - k.received),
+          }));
+          const soon = timed
+            .filter(
+              (k) =>
+                !k.revoked_at &&
+                k.remaining > 0 &&
+                k.remaining <= (horizon || 7) * 86400000,
+            )
+            .sort((a, b) => a.remaining - b.remaining);
+          return (
+            <>
+              <label>
+                Expiry filter
+                <select
+                  value={horizon}
+                  onChange={(e) => filter(Number(e.target.value))}
+                >
+                  <option value={0}>All keys</option>
+                  <option value={1}>Next 24 hours</option>
+                  <option value={7}>Next 7 days</option>
+                  <option value={30}>Next 30 days</option>
+                </select>
+              </label>
+              <p role="status">
+                {soon.length} active{" "}
+                {soon.length === 1 ? "key expires" : "keys expire"} within{" "}
+                {horizon === 1 ? "24 hours" : (horizon || 7) + " days"}. Times
+                follow the server clock.
+              </p>
+              {horizon && !soon.length ? (
+                <p>No active keys expire in this period.</p>
+              ) : (
+                <Grid
+                  page={page}
+                  head={["Prefix", "Expires", "Status", "Actions"]}
+                  rows={(horizon ? soon : timed).map((k) => {
+                    const p = { ...path, id: k.id },
+                      header = { "If-Match": '"' + k.version + '"' },
+                      active = !k.revoked_at && k.remaining > 0,
+                      minutes = Math.ceil(k.remaining / 60000),
+                      countdown =
+                        minutes <= 60
+                          ? minutes + " min"
+                          : minutes <= 1440
+                            ? Math.ceil(minutes / 60) + " hr"
+                            : Math.ceil(minutes / 1440) + " days";
+                    return [
+                      k.prefix + "••••",
+                      date(k.expires_at),
+                      k.revoked_at ? (
+                        "Revoked"
+                      ) : !active ? (
+                        "Expired"
+                      ) : k.remaining <= (horizon || 7) * 86400000 ? (
+                        <strong>Expires in {countdown}</strong>
+                      ) : (
+                        "Active"
+                      ),
+                      active && (
+                        <div className="row">
+                          <Confirm
+                            label="Rotate"
+                            impact={
+                              "Replace " +
+                              k.prefix +
+                              " immediately with grants " +
+                              grant +
+                              " for " +
+                              k.principal +
+                              "."
+                            }
+                            done={refresh}
+                            run={async (reason) =>
+                              (
+                                await read(
+                                  api.POST(`${base}/keys/{id}/rotate`, {
+                                    params: {
+                                      path: p,
+                                      header: {
+                                        ...header,
+                                        "Idempotency-Key": crypto.randomUUID(),
+                                      },
+                                    },
+                                    body: {
+                                      ...newKey(reason, k.principal),
+                                      grace_ms: 0,
+                                    },
+                                  }),
+                                )
+                              ).key ?? undefined
+                            }
+                          />
+                          <Confirm
+                            label="Revoke"
+                            impact={
+                              "Immediately disable " +
+                              k.prefix +
+                              " for " +
+                              k.principal +
+                              "."
+                            }
+                            done={refresh}
+                            run={async (reason) => {
+                              await read(
+                                api.POST(`${base}/keys/{id}/revoke`, {
+                                  params: { path: p, header },
+                                  body: { reason, confirm: true },
+                                }),
+                              );
+                            }}
+                          />
+                        </div>
+                      ),
+                    ];
+                  })}
+                />
+              )}
+            </>
+          );
+        }}
       </Panel>
     </>
   );

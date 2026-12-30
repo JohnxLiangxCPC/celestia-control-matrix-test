@@ -116,6 +116,13 @@ impl App {
         }) {
             return Err(DENY);
         }
+        if !body["input_rule"].is_null() {
+            let rule = serde_json::from_value(body["input_rule"].clone()).map_err(|_| BAD)?;
+            gateway_control::identity::blocked(self.pool(), &ctx, rule)
+                .await
+                .map_err(|_| FAIL)?;
+            return Err(DENY);
+        }
         ctx.policy_revision = revision.revision;
         let mut tx = self.begin().await?;
         let tenant = self.scope();

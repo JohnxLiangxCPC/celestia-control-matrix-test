@@ -1,4 +1,5 @@
 //! TLS provider, local data listener and PostgreSQL. No paid requests or external credentials.
+mod auth;
 use gateway_control::{
     config::publish::Registry,
     identity::keys::{Issue, KeyService},
@@ -189,6 +190,8 @@ async fn authenticated_provider() {
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     let binding: Value = serde_json::from_str(&line).unwrap();
+    auth::check(&pool, scope, &binding).await;
+    webhook(&pool, scope, &binding).await;
     let mut other_binding = binding.clone();
     other_binding["model"] = json!("interrupted");
     other_binding["rate_id"] = json!("interrupted-v2");
@@ -256,6 +259,14 @@ async fn authenticated_provider() {
     server.abort();
 
     let mut tx = scope.begin(&pool).await.unwrap();
+    let clean: bool = sqlx::query_scalar(
+        "SELECT count(*)>=2 AND bool_and(changes::jsonb=jsonb_build_object('rule','credential'))
+        FROM celestia.audit_events WHERE action='input.blocked'",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(clean);
     let expected = if std::env::var("CELESTIA_TEST_SDK").as_deref() == Ok("0") {
         25_i64
     } else {
@@ -348,4 +359,39 @@ async fn authenticated_provider() {
     assert_eq!(deferred, 2);
     assert!(slow);
     sink.abort();
+}
+
+async fn webhook(pool: &PgPool, scope: Tenant, binding: &Value) {
+    use gateway::webhooks::Worker;
+    let sink = uuid::Uuid::new_v4();
+    let mut cfg = json!({"org":scope.org,"project":scope.project,"sink":sink,"ca_file":binding["ca_file"],"key_file":binding["key_file"],
+        "url":format!("{}/events",binding["origin"].as_str().unwrap()),"since_unix":4102444800_i64,"kinds":["usage.conflict"]});
+    let load = |settings: &Value| Worker::load(pool.clone(), settings.to_string().as_bytes());
+    let worker = load(&cfg).unwrap();
+    let mut tx = scope.begin(pool).await.unwrap();
+    let event = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO celestia.outbox(org_id,project_id,event_id,kind,created_at,payload)
+        VALUES($1,$2,$3,'usage.conflict',to_timestamp(4102444800),jsonb_build_object('reservation_id',$3::uuid,'sensitive','hidden'))")
+        .bind(scope.org).bind(scope.project).bind(event).execute(&mut *tx).await.unwrap();
+    // Restrict this disposable sink to its own synthetic event on repeated fixture runs.
+    sqlx::query("INSERT INTO celestia.webhook_deliveries(org_id,project_id,event_id,sink,state)
+        SELECT org_id,project_id,event_id,$1,'delivered' FROM celestia.outbox WHERE kind='usage.conflict' AND event_id<>$2")
+        .bind(sink).bind(event).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (a, b) = tokio::join!(worker.step(), worker.step());
+    assert_ne!(a.unwrap(), b.unwrap());
+    let mut tx = scope.begin(pool).await.unwrap();
+    let changed=sqlx::query("UPDATE celestia.webhook_deliveries SET next_at=now() WHERE sink=$1 AND last_result='http_503' AND state='queued'")
+        .bind(sink).execute(&mut *tx).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    let restarted = load(&cfg).unwrap();
+    assert!(restarted.step().await.unwrap());
+    assert!(!restarted.step().await.unwrap());
+    let mut tx = scope.begin(pool).await.unwrap();
+    let delivered:bool=sqlx::query_scalar("SELECT state='delivered' AND attempts=2 FROM celestia.webhook_deliveries WHERE sink=$1 AND event_id=$2")
+        .bind(sink).bind(event).fetch_one(&mut *tx).await.unwrap();
+    assert!(delivered);
+    cfg["url"] = json!("http://127.0.0.1/events");
+    assert!(load(&cfg).is_err());
 }

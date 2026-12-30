@@ -67,7 +67,7 @@ async fn synchronize(registry: &Registry, models: &Models, etag: &mut String) ->
     Ok(())
 }
 
-async fn asset(Path(file): Path<String>) -> ResultAsset {
+pub(crate) async fn asset(Path(file): Path<String>) -> ResultAsset {
     let kind = if file.ends_with(".js") {
         "text/javascript"
     } else if file.ends_with(".css") {
