@@ -1,20 +1,16 @@
+import { useLocale } from "../locale";
+import type { Message } from "../messages";
 import { useState } from "react";
-import { base, read, type Result } from "../api/client";
-import {
-  Confirm,
-  Grid,
-  Panel,
-  collect,
-  date,
-  type View,
-} from "../components/shared";
+import { base, failureMessage, read, type Result } from "../api/client";
+import { Confirm, Grid, Panel, collect, type View } from "../components/shared";
 
 type Current = Result<"getProjectsProjectCurrent">;
 function Editor({ draft, revision, view }: { view: View } & Current) {
   const { api, path, refresh, session } = view;
+  const { t } = useLocale();
   const [text, set] = useState(JSON.stringify(draft, null, 2)),
     [valid, mark] = useState(""),
-    [message, show] = useState("");
+    [message, show] = useState<Message>();
   let parsed: Current["draft"] | undefined;
   try {
     const value = JSON.parse(text);
@@ -29,8 +25,8 @@ function Editor({ draft, revision, view }: { view: View } & Current) {
   };
   return (
     <>
-      <label>
-        Load local draft
+      <label className="draft-file">
+        {t("Load local draft")}
         <input
           type="file"
           accept=".json,application/json"
@@ -61,7 +57,7 @@ function Editor({ draft, revision, view }: { view: View } & Current) {
         />
       </label>
       <label>
-        Draft JSON
+        {t("Draft JSON")}
         <textarea
           rows={9}
           value={text}
@@ -69,13 +65,15 @@ function Editor({ draft, revision, view }: { view: View } & Current) {
           onChange={(e) => {
             set(e.target.value);
             mark("");
-            show("");
+            show(undefined);
           }}
         />
       </label>
       {parsed ? (
         <details>
-          <summary>Changes from revision {revision}</summary>
+          <summary>
+            {t("Changes from revision {revision}", { revision })}
+          </summary>
           {Array.from(
             new Set([...Object.keys(parsed), ...Object.keys(draft)]),
           ).map((key) =>
@@ -91,7 +89,7 @@ function Editor({ draft, revision, view }: { view: View } & Current) {
           )}
         </details>
       ) : (
-        <p role="alert">Enter a JSON object.</p>
+        <p role="alert">{t("Enter a JSON object.")}</p>
       )}
       <div className="row">
         <button
@@ -111,25 +109,28 @@ function Editor({ draft, revision, view }: { view: View } & Current) {
               if (result.valid) {
                 mark(text);
                 show("Validated");
+              } else {
+                mark("");
+                show(
+                  "Draft validation failed. Review the changes and try again.",
+                );
               }
             } catch (e) {
-              show((e as Error).message);
+              mark("");
+              show(failureMessage(e));
             }
           }}
         >
-          Validate draft
+          {t("Validate draft")}
         </button>
-        <output>{message}</output>
+        <output>{message && t(message)}</output>
         {parsed && valid === text && (
           <Confirm
-            label="Publish"
-            impact={
-              "Replace revision " +
-              revision +
-              " for " +
-              session.name +
-              " on all targeted nodes."
-            }
+            label={t("Publish")}
+            impact={t(
+              "Replace revision {revision} for {project} on all targeted nodes.",
+              { revision, project: session.name },
+            )}
             done={refresh}
             run={async (reason) => {
               await read(
@@ -152,10 +153,11 @@ function Status({
   view: View;
   revision: number;
 }) {
+  const { t, diagnostic } = useLocale();
   const [open, toggle] = useState(false);
   return (
     <details onToggle={(e) => toggle(e.currentTarget.open)}>
-      <summary>Node status</summary>
+      <summary>{t("Node status")}</summary>
       {open && (
         <Panel
           label="Acknowledgements"
@@ -170,16 +172,18 @@ function Status({
           {(s) => (
             <>
               <b>
-                {s.applied &&
-                s.nodes.length &&
-                s.nodes.every((n) => n.accepted === true)
-                  ? "Applied"
-                  : "Incomplete"}
+                {t(
+                  s.applied &&
+                    s.nodes.length &&
+                    s.nodes.every((n) => n.accepted === true)
+                    ? "Applied"
+                    : "Incomplete",
+                )}
               </b>
               {s.nodes.map((n) => (
                 <p key={String(n.node)}>
                   {String(n.node)} · {n.accepted ? "ACK" : "NACK"}{" "}
-                  {String(n.reason ?? "")}
+                  {diagnostic(String(n.reason ?? ""))}
                 </p>
               ))}
             </>
@@ -190,6 +194,7 @@ function Status({
   );
 }
 export function Revisions(view: View) {
+  const { t, date } = useLocale();
   const { session, api, path, page, range, refresh } = view;
   function history(latest?: number) {
     return (
@@ -209,20 +214,17 @@ export function Revisions(view: View) {
           <Grid
             page={page}
             head={["Version", "Published", "Rollout", ""]}
-            rows={list.reverse().map((r) => [
+            rows={list.toReversed().map((r) => [
               "v" + r.id,
               date(r.created_at),
               <Status view={view} revision={r.id} />,
               latest !== undefined && latest > r.id && (
                 <Confirm
-                  label={"Roll back to v" + r.id}
-                  impact={
-                    "Publish v" +
-                    r.id +
-                    " as a new revision in " +
-                    session.name +
-                    ". Revoked keys remain disabled."
-                  }
+                  label={t("Roll back to v{revision}", { revision: r.id })}
+                  impact={t(
+                    "Publish v{revision} as a new revision in {project}. Revoked keys remain disabled.",
+                    { revision: r.id, project: session.name },
+                  )}
                   done={refresh}
                   run={async (reason) => {
                     await read(

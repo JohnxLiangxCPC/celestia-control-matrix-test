@@ -1,18 +1,9 @@
+import { useLocale } from "../locale";
 import { useState } from "react";
 import { base, read, type Result } from "../api/client";
-import {
-  Confirm,
-  Grid,
-  Panel,
-  collect,
-  date,
-  type View,
-} from "../components/shared";
+import { Confirm, Grid, Panel, collect, type View } from "../components/shared";
 
 type Window = Result<"getProjectsProjectBalances">["data"][number];
-function percents(values: number[]) {
-  return values.map((n) => n + "%").join(", ") || "None";
-}
 
 function Editor({
   item,
@@ -23,6 +14,9 @@ function Editor({
   view: View;
   done: () => void;
 }) {
+  const { t, date } = useLocale();
+  const percents = (values: number[]) =>
+    values.map((n) => n + "%").join(", ") || t("None");
   const [text, set] = useState(item.thresholds.join(", "));
   const entries = text.trim() ? text.split(",").map((n) => n.trim()) : [];
   const thresholds = entries.map(Number).sort((a, b) => a - b);
@@ -34,9 +28,11 @@ function Editor({
     return <span>{percents(item.thresholds)}</span>;
   return (
     <details>
-      <summary>Edit alerts · {percents(item.thresholds)}</summary>
+      <summary>
+        {t("Edit alerts")} · {percents(item.thresholds)}
+      </summary>
       <label>
-        Thresholds (%)
+        {t("Thresholds (%)")}
         <input
           value={text}
           onChange={(e) => set(e.target.value)}
@@ -44,13 +40,21 @@ function Editor({
         />
       </label>
       <p>
-        Use up to ten different whole percentages, separated by commas. Clear to
-        disable.
+        {t(
+          "Use up to ten different whole percentages, separated by commas. Clear to disable.",
+        )}
       </p>
       {valid ? (
         <Confirm
-          label="Save thresholds"
-          impact={`Alerts for ${item.currency} starting ${date(item.starts_at)} will use ${percents(thresholds)}. The spending limit stays the same.`}
+          label={t("Save thresholds")}
+          impact={t(
+            "Alerts for {currency} starting {date} will use {thresholds}. The spending limit stays the same.",
+            {
+              currency: item.currency,
+              date: date(item.starts_at),
+              thresholds: percents(thresholds),
+            },
+          )}
           run={async (reason) => {
             await read(
               view.api.PATCH(`${base}/balances/{id}/warnings`, {
@@ -65,18 +69,19 @@ function Editor({
           done={done}
         />
       ) : (
-        <p role="alert">Choose distinct values from 1 to 100.</p>
+        <p role="alert">{t("Choose distinct values from 1 to 100.")}</p>
       )}
     </details>
   );
 }
 
 export function Budgets(view: View) {
+  const { t, date } = useLocale();
   const { api, path, range, page } = view;
   const [revision, set] = useState(0);
   return (
     <>
-      {revision > 0 && <p role="status">Budget alerts saved.</p>}
+      {revision > 0 && <p role="status">{t("Budget alerts saved.")}</p>}
       <Panel
         key={revision}
         label="Project budget windows"
@@ -99,12 +104,15 @@ export function Budgets(view: View) {
                   <strong>
                     {r.currency} · {date(r.starts_at)}
                   </strong>{" "}
-                  reached {percents(r.crossed)} during this period.
+                  {t("reached {thresholds} during this period.", {
+                    thresholds: r.crossed.map((n) => n + "%").join(", "),
+                  })}
                 </p>
               ))}
             <p>
-              Available funds exclude posted charges and all holds, including
-              pending reconciliation. Each alert is recorded once per period.
+              {t(
+                "Available funds exclude posted charges and all holds, including pending reconciliation. Each alert is recorded once per period.",
+              )}
             </p>
             <Grid
               page={page}

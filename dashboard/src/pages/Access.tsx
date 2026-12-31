@@ -1,14 +1,17 @@
+import { useLocale } from "../locale";
+import type { Message } from "../messages";
 import { useEffect, useState } from "react";
-import { base, read, Failure } from "../api/client";
+import { base, read, Failure, failureMessage } from "../api/client";
 import {
   Confirm,
   Grid,
   Panel,
   collect,
-  date,
+  ValidatedForm,
   type View,
 } from "../components/shared";
 export function Access({ session, api, path, refresh, page }: View) {
+  const { t, date, label } = useLocale();
   const [horizon, filter] = useState(0);
   const [tick, advance] = useState(() => performance.now());
   useEffect(() => {
@@ -26,19 +29,20 @@ export function Access({ session, api, path, refresh, page }: View) {
   return (
     <>
       <section>
-        <h2>Effective permissions</h2>
-        <p>{session.permissions.join(" · ")}</p>
+        <h2>{t("Effective permissions")}</h2>
+        <p>{session.permissions.map(label).join(" · ")}</p>
         <label>
-          Grants for new keys
+          {t("Grants for new keys")}
           <input value={grant} onChange={(e) => set(e.target.value)} />
         </label>
         <div className="row">
-          <p>Valid for 24 hours</p>
+          <p>{t("Valid for 24 hours")}</p>
           <Confirm
-            label="Issue key"
-            impact={
-              "Grant " + grant + " to " + session.actor + " for 24 hours."
-            }
+            label={t("Issue key")}
+            impact={t("Grant {grant} to {actor} for 24 hours.", {
+              grant,
+              actor: session.actor,
+            })}
             run={async (reason) =>
               (
                 await read(
@@ -90,25 +94,33 @@ export function Access({ session, api, path, refresh, page }: View) {
           return (
             <>
               <label>
-                Expiry filter
+                {t("Expiry filter")}
                 <select
                   value={horizon}
                   onChange={(e) => filter(Number(e.target.value))}
                 >
-                  <option value={0}>All keys</option>
-                  <option value={1}>Next 24 hours</option>
-                  <option value={7}>Next 7 days</option>
-                  <option value={30}>Next 30 days</option>
+                  <option value={0}>{t("All keys")}</option>
+                  <option value={1}>{t("Next 24 hours")}</option>
+                  <option value={7}>{t("Next 7 days")}</option>
+                  <option value={30}>{t("Next 30 days")}</option>
                 </select>
               </label>
               <p role="status">
-                {soon.length} active{" "}
-                {soon.length === 1 ? "key expires" : "keys expire"} within{" "}
-                {horizon === 1 ? "24 hours" : (horizon || 7) + " days"}. Times
-                follow the server clock.
+                {t(
+                  soon.length === 1
+                    ? "{count} active key expires within {period}. Times follow the server clock."
+                    : "{count} active keys expire within {period}. Times follow the server clock.",
+                  {
+                    count: soon.length,
+                    period:
+                      horizon === 1
+                        ? t("24 hours")
+                        : t("{count} days", { count: horizon || 7 }),
+                  },
+                )}
               </p>
               {horizon && !soon.length ? (
-                <p>No active keys expire in this period.</p>
+                <p>{t("No active keys expire in this period.")}</p>
               ) : (
                 <Grid
                   page={page}
@@ -120,35 +132,40 @@ export function Access({ session, api, path, refresh, page }: View) {
                       minutes = Math.ceil(k.remaining / 60000),
                       countdown =
                         minutes <= 60
-                          ? minutes + " min"
+                          ? t("{count} min", { count: minutes })
                           : minutes <= 1440
-                            ? Math.ceil(minutes / 60) + " hr"
-                            : Math.ceil(minutes / 1440) + " days";
+                            ? t("{count} hr", {
+                                count: Math.ceil(minutes / 60),
+                              })
+                            : t("{count} days", {
+                                count: Math.ceil(minutes / 1440),
+                              });
                     return [
                       k.prefix + "••••",
                       date(k.expires_at),
                       k.revoked_at ? (
-                        "Revoked"
+                        t("Revoked")
                       ) : !active ? (
-                        "Expired"
+                        t("Expired")
                       ) : k.remaining <= (horizon || 7) * 86400000 ? (
-                        <strong>Expires in {countdown}</strong>
+                        <strong>
+                          {t("Expires in {time}", { time: countdown })}
+                        </strong>
                       ) : (
-                        "Active"
+                        t("Active")
                       ),
                       active && (
                         <div className="row">
                           <Confirm
-                            label="Rotate"
-                            impact={
-                              "Replace " +
-                              k.prefix +
-                              " immediately with grants " +
-                              grant +
-                              " for " +
-                              k.principal +
-                              "."
-                            }
+                            label={t("Rotate")}
+                            impact={t(
+                              "Replace {prefix} immediately with grants {grant} for {principal}.",
+                              {
+                                prefix: k.prefix,
+                                grant,
+                                principal: k.principal,
+                              },
+                            )}
                             done={refresh}
                             run={async (reason) =>
                               (
@@ -171,14 +188,11 @@ export function Access({ session, api, path, refresh, page }: View) {
                             }
                           />
                           <Confirm
-                            label="Revoke"
-                            impact={
-                              "Immediately disable " +
-                              k.prefix +
-                              " for " +
-                              k.principal +
-                              "."
-                            }
+                            label={t("Revoke")}
+                            impact={t(
+                              "Immediately disable {prefix} for {principal}.",
+                              { prefix: k.prefix, principal: k.principal },
+                            )}
                             done={refresh}
                             run={async (reason) => {
                               await read(
@@ -203,18 +217,22 @@ export function Access({ session, api, path, refresh, page }: View) {
   );
 }
 export function Trial() {
+  const { t } = useLocale();
+  const [message, edit] = useState<string>();
+  const [error, fail] = useState<Message>();
   const [reply, show] = useState(""),
     [busy, wait] = useState(false);
   return (
     <section>
-      <h2>Test a model route</h2>
-      <form
+      <h2>{t("Test a model route")}</h2>
+      <ValidatedForm
         autoComplete="off"
         onSubmit={async (e) => {
           e.preventDefault();
           if (busy) return;
           wait(true);
           show("");
+          fail(undefined);
           const form = new FormData(e.currentTarget);
           try {
             const res = await fetch("/v1/chat/completions", {
@@ -233,16 +251,11 @@ export function Trial() {
             if (!res.ok) throw new Failure(res.status);
             const data = await res.json();
             const text = data?.choices?.[0]?.message?.content;
-            show(
-              typeof text === "string"
-                ? text
-                : "Invalid response from gateway.",
-            );
+            if (typeof text === "string") show(text);
+            else fail("Invalid response from gateway.");
           } catch (e) {
-            show(
-              e instanceof Failure
-                ? e.message
-                : "Trial failed. Check usage before retrying.",
+            fail(
+              failureMessage(e, "Trial failed. Check usage before retrying."),
             );
           } finally {
             wait(false);
@@ -250,29 +263,32 @@ export function Trial() {
         }}
       >
         <label>
-          Project key
+          {t("Project key")}
           <input autoComplete="off" required name="key" type="password" />
         </label>
         <label>
-          Model alias
+          {t("Model alias")}
           <input name="alias" required defaultValue="review" />
         </label>
         <label>
-          Message
+          {t("Message")}
           <textarea
             name="message"
             required
-            defaultValue="Reply with a greeting."
+            value={message ?? t("Reply with a greeting.")}
+            onChange={(e) => edit(e.target.value)}
           />
         </label>
         <p>
-          This request can spend project funds. Check the selected route before
-          sending.
+          {t(
+            "This request can spend project funds. Check the selected route before sending.",
+          )}
         </p>
         <button className="primary" disabled={busy}>
-          {busy ? "Sending…" : "Send request"}
+          {t(busy ? "Sending…" : "Send request")}
         </button>
-      </form>
+      </ValidatedForm>
+      {error && <p role="alert">{t(error)}</p>}
       <output>{reply}</output>
     </section>
   );

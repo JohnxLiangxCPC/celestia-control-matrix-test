@@ -1,19 +1,14 @@
+import { useLocale } from "../locale";
 import { useState } from "react";
 import { base, read } from "../api/client";
-import {
-  Confirm,
-  Panel,
-  collect,
-  Grid,
-  date,
-  type View,
-} from "../components/shared";
+import { Confirm, Panel, collect, Grid, type View } from "../components/shared";
 export function Deliveries({ api, path, range, page, session }: View) {
+  const { t, date, label, diagnostic } = useLocale();
   const [version, set] = useState(0);
   return (
     <>
       {version > 0 && (
-        <p role="status">Replay queued with the original event ID.</p>
+        <p role="status">{t("Replay queued with the original event ID.")}</p>
       )}
       <Panel
         key={version}
@@ -47,15 +42,18 @@ export function Deliveries({ api, path, range, page, session }: View) {
                   {r.event_id}
                 </details>,
                 r.sink,
-                r.state,
+                label(r.state),
                 r.attempts,
-                r.last_result ?? "—",
+                diagnostic(r.last_result ?? "—"),
                 r.state === "queued" ? date(r.next_at) : "—",
                 r.state === "failed" &&
                 session.permissions.includes("Publish") ? (
                   <Confirm
-                    label="Replay"
-                    impact={`Requeue event ${r.event_id} for destination ${r.sink}. The receiver may have seen it already.`}
+                    label={t("Replay")}
+                    impact={t(
+                      "Requeue event {event} for destination {sink}. The receiver may have seen it already.",
+                      { event: r.event_id, sink: r.sink },
+                    )}
                     done={() => set((v) => v + 1)}
                     run={async (reason) => {
                       await read(
@@ -75,7 +73,7 @@ export function Deliveries({ api, path, range, page, session }: View) {
               ])}
             />
           ) : (
-            <p>No webhook deliveries in this period.</p>
+            <p>{t("No webhook deliveries in this period.")}</p>
           )
         }
       </Panel>

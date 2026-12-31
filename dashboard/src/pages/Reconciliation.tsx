@@ -1,6 +1,7 @@
+import { useLocale } from "../locale";
 import { useState } from "react";
 import { base, read, type Result } from "../api/client";
-import { Confirm, Grid, Panel, date, type View } from "../components/shared";
+import { Confirm, Grid, Panel, type View } from "../components/shared";
 
 type Queue = Result<"pendingReviews">;
 type Hold = Queue["data"][number];
@@ -9,12 +10,12 @@ const filters = {
   mine: "Assigned to me",
   unassigned: "Unassigned",
   overdue: "Overdue",
-};
+} as const;
 const actions = {
   verify_usage: "Verify usage",
   contact_provider: "Contact provider",
   escalate: "Escalate",
-};
+} as const;
 
 function Review({
   item,
@@ -28,6 +29,7 @@ function Review({
   done: () => void;
 }) {
   const { path, session, api } = view;
+  const { t } = useLocale();
   const [owner, assign] = useState(item.assignee ?? session.actor);
   const [minutes, delay] = useState(1440);
   const [action, choose] = useState<keyof typeof actions>(
@@ -39,17 +41,17 @@ function Review({
     (session.role !== "Admin" ||
       (item.assignee && session.actor !== item.assignee))
   )
-    return <span>Read only</span>;
+    return <span>{t("Read only")}</span>;
   return (
     <details>
-      <summary>{item.assignee ? "Update" : "Claim"}</summary>
+      <summary>{t(item.assignee ? "Update" : "Claim")}</summary>
       {isOwner ? (
         <label>
-          Reviewer
+          {t("Reviewer")}
           <select value={owner} onChange={(e) => assign(e.target.value)}>
             {!reviewers.some((r) => r.id === owner) && (
               <option value={owner} disabled>
-                Choose a reviewer
+                {t("Choose a reviewer")}
               </option>
             )}
             {reviewers.map((r) => (
@@ -60,40 +62,51 @@ function Review({
           </select>
         </label>
       ) : (
-        <p>Assign to me</p>
+        <p>{t("Assign to me")}</p>
       )}
       <label>
-        Next action
+        {t("Next action")}
         <select
           value={action}
           onChange={(e) => choose(e.target.value as keyof typeof actions)}
         >
           {Object.entries(actions).map(([key, title]) => (
             <option key={key} value={key}>
-              {title}
+              {t(title)}
             </option>
           ))}
         </select>
       </label>
       <label>
-        Due in
+        {t("Due in")}
         <select value={minutes} onChange={(e) => delay(Number(e.target.value))}>
-          {[
-            [60, "1 hour"],
-            [240, "4 hours"],
-            [1440, "1 day"],
-            [4320, "3 days"],
-            [10080, "7 days"],
-          ].map(([n, title]) => (
+          {(
+            [
+              [60, "1 hour"],
+              [240, "4 hours"],
+              [1440, "1 day"],
+              [4320, "3 days"],
+              [10080, "7 days"],
+            ] as const
+          ).map(([n, title]) => (
             <option key={n} value={n}>
-              {title}
+              {t(title)}
             </option>
           ))}
         </select>
       </label>
       <Confirm
-        label="Save review"
-        impact={`${actions[action]} · ${reviewers.find((r) => r.id === owner)?.name ?? "Me"} · due in ${minutes / 60} hours. This will replace the deadline. No funds will move.`}
+        label={t("Save review")}
+        impact={t(
+          minutes === 60
+            ? "{action} · {owner} · due in {hours} hour. This will replace the deadline. No funds will move."
+            : "{action} · {owner} · due in {hours} hours. This will replace the deadline. No funds will move.",
+          {
+            action: t(actions[action]),
+            owner: reviewers.find((r) => r.id === owner)?.name ?? t("Me"),
+            hours: minutes / 60,
+          },
+        )}
         run={async (reason) => {
           await read(
             api.PATCH(`${base}/reconciliations/{id}`, {
@@ -119,18 +132,20 @@ function Review({
 
 export function Reconciliation(view: View) {
   const { path, session, api } = view;
+  const { t, date } = useLocale();
   const [filter, set] = useState<keyof typeof filters>("all");
   const [pages, move] = useState<string[]>([]);
   const [revision, bump] = useState(0);
-  const [message, notify] = useState("");
+  const [saved, notify] = useState(false);
   const after = pages.at(-1);
   return (
     <>
       <p>
-        All pending holds, oldest first. Recording a review leaves balances
-        unchanged.
+        {t(
+          "All pending holds, oldest first. Recording a review leaves balances unchanged.",
+        )}
       </p>
-      {message && <p role="status">{message}</p>}
+      {saved && <p role="status">{t("Review saved. Funds remain on hold.")}</p>}
       <Panel
         key={filter + after + revision}
         label="Pending holds"
@@ -152,11 +167,11 @@ export function Reconciliation(view: View) {
                   className={filter === key ? "primary" : ""}
                   onClick={() => {
                     move([]);
-                    notify("");
+                    notify(false);
                     set(key);
                   }}
                 >
-                  {filters[key]} ({counts[key]})
+                  {t(filters[key])} ({counts[key]})
                 </button>
               ))}
             </div>
@@ -173,20 +188,28 @@ export function Reconciliation(view: View) {
               rows={data.map((item) => [
                 <details>
                   <summary>{date(item.created_at)}</summary>
-                  <div>Reservation {item.id}</div>
-                  <div>Request {item.request_id}</div>
-                  {item.task_id && <div>Task {item.task_id}</div>}
+                  <div>
+                    {t("Reservation")} {item.id}
+                  </div>
+                  <div>
+                    {t("Request")} {item.request_id}
+                  </div>
+                  {item.task_id && (
+                    <div>
+                      {t("Task")} {item.task_id}
+                    </div>
+                  )}
                 </details>,
                 item.estimate + " " + item.currency,
                 item.assignee === session.actor
-                  ? "Me"
+                  ? t("Me")
                   : (reviewers.find((r) => r.id === item.assignee)?.name ??
                     item.assignee ??
-                    "Unassigned"),
-                item.next_action ? actions[item.next_action] : "—",
+                    t("Unassigned")),
+                item.next_action ? t(actions[item.next_action]) : "—",
                 item.due_at ? (
                   <>
-                    {item.overdue && <strong>Overdue · </strong>}
+                    {item.overdue && <strong>{t("Overdue")} · </strong>}
                     {date(item.due_at)}
                   </>
                 ) : (
@@ -198,7 +221,7 @@ export function Reconciliation(view: View) {
                   reviewers={reviewers}
                   view={view}
                   done={() => {
-                    notify("Review saved. Funds remain on hold.");
+                    notify(true);
                     move([]);
                     bump((n) => n + 1);
                   }}
@@ -211,13 +234,13 @@ export function Reconciliation(view: View) {
                   disabled={!after}
                   onClick={() => move(pages.slice(0, -1))}
                 >
-                  Previous
+                  {t("Previous")}
                 </button>
                 <button
                   disabled={!next}
                   onClick={() => next && move([...pages, next])}
                 >
-                  Next
+                  {t("Next")}
                 </button>
               </div>
             )}

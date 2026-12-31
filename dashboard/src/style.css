@@ -138,7 +138,7 @@ header {
   color: var(--muted);
   font-size: 14px;
 }
-header span {
+header .project-name {
   max-width: 30vw;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -190,6 +190,7 @@ dialog {
   overflow-wrap: anywhere;
 }
 dialog {
+  white-space: normal;
   margin: auto;
   max-width: min(450px, 92vw);
   color: inherit;
@@ -372,5 +373,110 @@ code {
   }
   h1 {
     font-size: 24px;
+  }
+}
+
+.draft-file {
+  position: relative;
+  width: fit-content;
+  cursor: pointer;
+  padding: 10px 13px;
+  border: 1px solid #cbd3e2;
+  border-radius: 7px;
+}
+.draft-file:hover {
+  background: #f3f5fc;
+}
+.draft-file:focus-within {
+  outline: 3px solid #7984fd;
+  outline-offset: 2px;
+}
+.draft-file input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  clip-path: inset(50%);
+}
+:lang(zh-TW) {
+  letter-spacing: normal;
+}
+.settings-button {
+  flex-shrink: 0;
+  gap: 7px;
+  padding: 8px 12px;
+  color: var(--muted);
+}
+.signin .settings-button {
+  justify-content: center;
+  margin-top: 12px;
+}
+.settings {
+  width: 410px;
+  text-align: left;
+  font-size: 15px;
+  color: #182338;
+}
+.settings fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.settings legend {
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 4px;
+}
+.settings legend svg {
+  vertical-align: middle;
+  color: var(--accent);
+  margin-right: 4px;
+}
+.settings label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  cursor: pointer;
+  margin: 8px 0 0;
+}
+.settings label:has(:checked) {
+  border-color: var(--accent);
+  color: #4337b8;
+  background: #f5f4ff;
+}
+.settings input {
+  width: 17px;
+  height: 17px;
+  min-height: 0;
+  accent-color: var(--accent);
+  margin: 0;
+}
+.settings p {
+  font-size: 14px;
+  margin: 14px 0 22px;
+}
+.settings button {
+  margin: 0 0 0 auto;
+  min-width: 88px;
+  width: auto;
+}
+@media (max-width: 850px) {
+  header .breadcrumb {
+    display: none;
+  }
+  header .settings-button {
+    font-size: 13px;
+    padding: 7px;
+    margin-left: 4px;
+  }
+}
+@media (max-width: 360px) {
+  header .settings-button span {
+    display: none;
   }
 }

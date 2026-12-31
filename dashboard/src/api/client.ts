@@ -1,3 +1,4 @@
+import type { Message } from "../messages";
 import createClient from "openapi-fetch";
 import type { paths, operations } from "./generated/schema";
 export const base = "/admin/v1/orgs/{org}/projects/{project}";
@@ -15,22 +16,33 @@ export function connect(token?: string) {
     headers: token ? { Authorization: "Bearer " + token } : undefined,
   });
 }
+const failures: Partial<Record<number, Message>> = {
+  400: "Check the values and try again.",
+  401: "Your session is invalid or expired. Sign in again.",
+  403: "Access denied. Request permission from a project owner.",
+  404: "The requested resource was not found.",
+  409: "This change conflicts with an existing record.",
+  412: "The version changed. Refresh and review the latest changes.",
+  413: "The request exceeds the size limit.",
+  422: "Check the values and try again.",
+  429: "Too many requests. Check usage before retrying.",
+};
 export class Failure extends Error {
+  readonly key: Message;
   constructor(readonly status: number) {
-    super(
-      status === 403
-        ? "Access denied. Request permission from a project owner."
-        : status === 401
-          ? "Your session is invalid or expired. Sign in again."
-          : status === 412
-            ? "The version changed. Refresh and review the latest changes."
-            : status === 422
-              ? "Check the values and try again."
-              : status === 409
-                ? "This change conflicts with an existing record."
-                : "Unable to reach the service. Refresh to check the current state.",
-    );
+    const key =
+      failures[status] ??
+      "Unable to reach the service. Refresh to check the current state.";
+    super(key);
+    this.key = key;
   }
+}
+
+export function failureMessage(
+  error: unknown,
+  fallback: Message = "Unable to reach the service. Refresh to check the current state.",
+): Message {
+  return error instanceof Failure ? error.key : fallback;
 }
 export async function read<T>(
   operation: Promise<{ response: Response; data?: T }>,

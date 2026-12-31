@@ -1,4 +1,5 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
+import { zhTW } from "../src/messages";
 const id = "aaaaaaaa-0000-0000-0000-000000000000";
 const secret = "one-time-synthetic-marker";
 const roles = {
@@ -539,4 +540,239 @@ test("loading a local draft preserves review and never publishes automatically",
     page.getByRole("button", { name: "Publish", exact: true }),
   ).toBeVisible();
   expect(writes).toEqual(["validate"]);
+});
+
+async function switchLanguage(
+  page: Page,
+  language: "zh-TW" | "en",
+  scope: Page | Locator = page,
+) {
+  const toChinese = language === "zh-TW";
+  await scope
+    .getByRole("button", { name: toChinese ? "System settings" : "系統設定" })
+    .click();
+  const dialog = page.getByRole("dialog", { name: /System settings|系統設定/ });
+  await expect(dialog.getByRole("radio")).toHaveCount(2);
+  await dialog
+    .getByRole("radio", { name: toChinese ? "繁體中文" : "English" })
+    .check();
+  await expect(dialog.getByRole("group")).toHaveAccessibleName(
+    toChinese ? "語言" : "Language",
+  );
+  await expect(page.locator("html")).toHaveAttribute("lang", language);
+  await dialog
+    .getByRole("button", { name: toChinese ? "完成" : "Done" })
+    .click();
+}
+
+test("system settings immediately translate sign-in validation and persist only the language", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await page.getByLabel("Organization ID").fill("test");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "Enter a valid Organization ID.",
+  );
+  await switchLanguage(page, "zh-TW");
+  await expect(page).toHaveTitle("登入 | Celestia");
+  await expect(page.getByRole("alert")).toHaveText("請輸入有效的組織 ID。");
+  await expect(page.getByLabel("組織 ID")).toHaveValue("test");
+  await page.getByLabel("組織 ID").fill(id);
+  await page.getByLabel("專案 ID").fill(id);
+  await page.getByRole("button", { name: "登入" }).click();
+  await expect(page.getByRole("alert")).toHaveText("請填寫身分權杖。");
+  await page.route("**/admin/v1/**", (route) =>
+    route.fulfill({ status: 401, json: {} }),
+  );
+  await page.getByLabel("身分權杖").fill("test-identity");
+  await page.getByRole("button", { name: "登入" }).click();
+  await expect(page.getByRole("alert")).toContainText("登入失敗");
+  expect(
+    await page.evaluate(() => [{ ...localStorage }, { ...sessionStorage }]),
+  ).toEqual([{ "celestia.language": "zh-TW" }, {}]);
+  await page.reload();
+  await expect(page.getByLabel("身分權杖")).toHaveValue("");
+  await switchLanguage(page, "en");
+  await page.reload();
+  await expect(page).toHaveTitle("Sign in | Celestia");
+});
+
+test("changing language preserves draft edits and translates every route without extra requests", async ({
+  page,
+}) => {
+  const writes = await login(page, "Owner");
+  const reads: string[] = [];
+  page.on("request", (r) => reads.push(r.url()));
+  await page.getByRole("link", { name: "Revisions" }).click();
+  await page.getByText("Node status").first().click();
+  await expect(page.getByText(/NACK/)).toBeVisible();
+  await page.getByLabel("Draft JSON").fill("{");
+  const count = reads.length;
+  await switchLanguage(page, "zh-TW");
+  expect(reads).toHaveLength(count);
+  await expect(page.getByLabel("JSON 草稿")).toHaveValue("{");
+  await expect(page.getByRole("alert")).toHaveText("請輸入 JSON 物件。");
+  await expect(page.getByText(/版本不符/)).toBeVisible();
+  await expect(page.locator("tbody tr").first()).toContainText("v2");
+  await page.route("**/reconciliations**", (r) =>
+    r.fulfill({
+      json: {
+        data: [],
+        counts: { all: 0, mine: 0, overdue: 0, unassigned: 0 },
+        reviewers: [],
+        next: null,
+      },
+    }),
+  );
+  const names = [
+    "總覽",
+    "追蹤紀錄",
+    "預算與用量",
+    "對帳",
+    "模型管理",
+    "MCP 工具",
+    "代理程式與任務",
+    "測試請求",
+    "身分與金鑰",
+    "版本管理",
+    "稽核紀錄",
+  ];
+  await expect(page.locator("nav a")).toHaveText(names);
+  for (const name of names) {
+    await page.getByRole("link", { name, exact: true }).click();
+    await expect(page).toHaveTitle(
+      name === "總覽" ? "Celestia" : name + " | Celestia",
+    );
+    await expect(page.locator("h1")).toHaveText(name);
+    await expect(page.getByText("載入中…")).toHaveCount(0);
+    if (name === "總覽") {
+      await expect(page.getByRole("img")).toHaveAccessibleName(
+        "24 個時段的費用（USD）",
+      );
+      await page.getByText("檢視本次嘗試").click();
+      await expect(
+        page.getByText("已包含的工具費用 · web_search · 0.0002 USD"),
+      ).toBeVisible();
+    }
+    if (name === "對帳")
+      await expect(page.getByText("沒有符合條件的待對帳款項。")).toBeVisible();
+  }
+  await switchLanguage(page, "en");
+  await expect(page).toHaveTitle("Audit log | Celestia");
+  expect(writes).toEqual([]);
+});
+
+test("mobile settings translate denied access and trial errors without sending twice", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page, "Developer");
+  await switchLanguage(page, "zh-TW");
+  await expect(page.getByRole("alert")).toHaveText(
+    "無法存取此頁面。需要「稽核」權限。",
+  );
+  await page.getByRole("link", { name: "測試請求" }).click();
+  const field = page.getByLabel("訊息");
+  await expect(field).toHaveValue("請回覆一句問候語。");
+  await field.fill("Hello 原文");
+  await page.getByLabel("專案金鑰", { exact: true }).fill("test-project");
+  let sends = 0;
+  await page.route("**/v1/chat/completions", (r) => {
+    sends++;
+    expect(r.request().postDataJSON().messages[0].content).toBe("Hello 原文");
+    return r.fulfill({ status: 429, json: {} });
+  });
+  await page.getByRole("button", { name: "傳送請求" }).click();
+  await expect(page.getByRole("alert")).toContainText("請求過於頻繁");
+  expect(
+    await page.evaluate(() => document.body.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await switchLanguage(page, "en");
+  await expect(page.getByRole("alert")).toContainText("Too many requests");
+  await expect(page.getByLabel("Message")).toHaveValue("Hello 原文");
+  await expect(page.getByLabel("Project key", { exact: true })).toHaveValue(
+    "test-project",
+  );
+  expect(sends).toBe(1);
+});
+
+test("localized read and confirmation failures retain retry and version protections", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  await page.route("**/usage?*", (r) => r.abort(), { times: 1 });
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(page.getByRole("alert")).toContainText("Unable to reach");
+  await switchLanguage(page, "zh-TW");
+  await expect(page.getByRole("alert")).toContainText("無法連線至服務");
+  await page.getByRole("button", { name: "重試" }).click();
+  await expect(page.getByText("檢視本次嘗試")).toBeVisible();
+  await page.getByRole("link", { name: "版本管理" }).click();
+  let writes = 0;
+  await page.route("**/rollback", (route) => {
+    writes++;
+    expect(route.request().headers()["if-match"]).toBe('"2"');
+    expect(route.request().postDataJSON().reason).toBe("版本衝突測試");
+    return route.fulfill({
+      status: 412,
+      json: { error: { message: "untrusted detail" } },
+    });
+  });
+  await page.getByRole("button", { name: "回復至 v1" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByLabel("原因").fill("版本衝突測試");
+  await dialog.getByRole("button", { name: "確認" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("版本已變更");
+  await switchLanguage(page, "en", dialog);
+  await expect(dialog.getByRole("alert")).toContainText("The version changed");
+  await expect(dialog.getByRole("button", { name: "Confirm" })).toBeDisabled();
+  expect(writes).toBe(1);
+});
+
+test.describe("Chinese browser with storage disabled", () => {
+  test.use({ locale: "zh-TW" });
+  test("organization sign-in follows the browser and allows an in-memory override", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "localStorage", {
+        get() {
+          throw new Error("unavailable");
+        },
+      });
+    });
+    await page.route("**/auth/session", (r) => r.fulfill({ status: 401 }));
+    await page.route("/", async (r) => {
+      const response = await r.fetch();
+      await r.fulfill({
+        response,
+        body: (await response.text()).replace(
+          "<head>",
+          '<head><meta name="celestia-auth" content="oidc">',
+        ),
+      });
+    });
+    await page.goto("/");
+    await expect(
+      page.getByRole("link", { name: "使用組織帳號登入" }),
+    ).toHaveAttribute("href", "/auth/login");
+    await page.getByRole("button", { name: "系統設定" }).click();
+    await page.getByRole("radio", { name: "English" }).check();
+    await expect(page.getByRole("status")).toContainText(
+      "Browser storage is unavailable",
+    );
+    await page.keyboard.press("Escape");
+    await expect(
+      page.getByRole("link", { name: "Sign in with your organization" }),
+    ).toHaveAttribute("href", "/auth/login");
+  });
+});
+
+test("Traditional Chinese retains all message parameters", () => {
+  const fields = (text: string) => (text.match(/\{\w+\}/g) ?? []).sort();
+  for (const [english, chinese] of Object.entries(zhTW)) {
+    expect(chinese.trim(), english).not.toEqual("");
+    expect(fields(chinese), english).toEqual(fields(english));
+  }
 });

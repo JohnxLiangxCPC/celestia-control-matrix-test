@@ -1,8 +1,9 @@
+import { useLocale } from "../locale";
 import { Deliveries } from "./Deliveries";
 import { Budgets } from "./Budgets";
 import { useState } from "react";
 import { base, read, type Result } from "../api/client";
-import { Grid, Panel, collect, date, type View } from "../components/shared";
+import { Grid, Panel, collect, type View } from "../components/shared";
 import { Access, Trial } from "./Access";
 import { Revisions } from "./Revisions";
 import { Reconciliation } from "./Reconciliation";
@@ -33,12 +34,12 @@ const dimensions = {
   provider: "Provider",
   key_prefix: "Key prefix",
   date: "Date (UTC)",
-};
+} as const;
 type Dimension = keyof typeof dimensions;
 function groupName(row: Usage[number], dimension: Dimension) {
   if (dimension === "date")
     return new Date(row.created_at).toISOString().slice(0, 10);
-  return row[dimension] ?? "No key";
+  return row[dimension] ?? null;
 }
 
 function Breakdown({
@@ -47,13 +48,15 @@ function Breakdown({
   dimension,
 }: {
   items: Usage;
-  select: (currency: string, group: string) => void;
+  select: (currency: string, group: string | null) => void;
   dimension: Dimension;
 }) {
-  const groups = new Map<string, Map<string, string[]>>();
+  const { t } = useLocale();
+  const groups = new Map<string, Map<string | null, string[]>>();
   for (const row of items) {
     if (row.state !== "posted") continue;
-    const values = groups.get(row.currency) ?? new Map<string, string[]>();
+    const values =
+      groups.get(row.currency) ?? new Map<string | null, string[]>();
     const name = groupName(row, dimension);
     const amounts = values.get(name) ?? [];
     amounts.push(row.posted);
@@ -72,14 +75,14 @@ function Breakdown({
       ]}
       rows={Array.from(groups).flatMap(([currency, values]) =>
         Array.from(values)
-          .sort(([a], [b]) => a.localeCompare(b))
+          .sort(([a], [b]) => (a ?? "").localeCompare(b ?? ""))
           .map(([name, amounts]) => [
-            name,
+            name ?? t("No key"),
             currency,
             String(amounts.length),
             sum(amounts),
             <button onClick={() => select(currency, name)}>
-              Inspect {name} · {currency}
+              {t("Inspect")} {name ?? t("No key")} · {currency}
             </button>,
           ]),
       )}
@@ -88,8 +91,12 @@ function Breakdown({
 }
 
 function Costs({ view, items }: { view: View; items: Usage }) {
+  const { t, date, label } = useLocale();
   const [dimension, group] = useState<Dimension>("model");
-  const [filter, choose] = useState<{ currency: string; name: string }>();
+  const [filter, choose] = useState<{
+    currency: string;
+    name: string | null;
+  }>();
   const attempts = filter
     ? items.filter(
         (r) =>
@@ -126,10 +133,10 @@ function Costs({ view, items }: { view: View; items: Usage }) {
         return (
           <div key={c}>
             <div className="stats">
-              {["Posted", "On hold", "Pending reconciliation"].map(
+              {(["Posted", "On hold", "Pending reconciliation"] as const).map(
                 (name, i) => (
                   <div key={name}>
-                    <small>{name}</small>
+                    <small>{t(name)}</small>
                     <strong>
                       {totals[i]} <em>{c}</em>
                     </strong>
@@ -138,13 +145,15 @@ function Costs({ view, items }: { view: View; items: Usage }) {
               )}
             </div>
             {rows.some((r) => r.state === "pending") && (
-              <a href="#reconciliation">Review pending holds →</a>
+              <a href="#reconciliation">{t("Review pending holds →")}</a>
             )}
-            <h3>Posted charges over time</h3>
+            <h3>{t("Posted charges over time")}</h3>
             <div
               className="bars"
               role="img"
-              aria-label={"Charges in " + c + " across 24 time intervals"}
+              aria-label={t("Charges in {currency} across 24 time intervals", {
+                currency: c,
+              })}
             >
               {values.map((v, i) => (
                 <i
@@ -161,16 +170,22 @@ function Costs({ view, items }: { view: View; items: Usage }) {
             </div>
             <div className="row">
               <small>{date(new Date(range.since * 1000).toISOString())}</small>
-              <small>Now</small>
+              <small>{t("Now")}</small>
             </div>
           </div>
         );
       })}
       {page === "usage" && items.some((r) => r.state === "posted") && (
         <>
-          <h3>Posted charges by {dimensions[dimension].toLowerCase()}</h3>
+          <h3>
+            {t("Posted charges by {dimension}", {
+              dimension: t(dimensions[dimension]).replace(/^[A-Z]/, (c) =>
+                c.toLowerCase(),
+              ),
+            })}
+          </h3>
           <label>
-            Group charges by
+            {t("Group charges by")}
             <select
               value={dimension}
               onChange={(e) => {
@@ -180,7 +195,7 @@ function Costs({ view, items }: { view: View; items: Usage }) {
             >
               {Object.entries(dimensions).map(([key, name]) => (
                 <option key={key} value={key}>
-                  {name}
+                  {t(name)}
                 </option>
               ))}
             </select>
@@ -192,9 +207,9 @@ function Costs({ view, items }: { view: View; items: Usage }) {
           />
           {filter && (
             <p role="status">
-              Showing {filter.name} · {filter.currency}{" "}
+              {t("Showing")} {filter.name ?? t("No key")} · {filter.currency}{" "}
               <button onClick={() => choose(undefined)}>
-                Show all attempts
+                {t("Show all attempts")}
               </button>
             </p>
           )}
@@ -216,32 +231,48 @@ function Costs({ view, items }: { view: View; items: Usage }) {
           .map((r) => [
             date(r.created_at),
             r.rate_id,
-            r.state,
+            label(r.state),
             r.estimate,
             r.posted + " " + r.currency,
             r.attempt_id ? (
               <details>
-                <summary>View attempt</summary>
-                <div>Request {r.request_id}</div>
-                <div>Attempt {r.attempt_id}</div>
+                <summary>{t("View attempt")}</summary>
                 <div>
-                  Provider {r.provider} · Model {r.model}
+                  {t("Request")} {r.request_id}
                 </div>
-                <div>Key prefix {r.key_prefix ?? "No key"}</div>
-                {r.task_id && <div>Task {r.task_id}</div>}
+                <div>
+                  {t("Attempt")} {r.attempt_id}
+                </div>
+                <div>
+                  {t("Provider")} {r.provider} · {t("Model")} {r.model}
+                </div>
+                <div>
+                  {t("Key prefix")} {r.key_prefix ?? t("No key")}
+                </div>
+                {r.task_id && (
+                  <div>
+                    {t("Task")} {r.task_id}
+                  </div>
+                )}
                 {r.hosted_tool && (
                   <div>
-                    Included tool fee · {r.hosted_tool} · {r.hosted_fee}{" "}
+                    {t("Included tool fee")} · {r.hosted_tool} · {r.hosted_fee}{" "}
                     {r.currency}
                   </div>
                 )}
                 {r.output_tokens == null ? (
-                  <div>Usage unavailable</div>
+                  <div>{t("Usage unavailable")}</div>
                 ) : (
                   <>
-                    <div>Uncached input {r.input_uncached}</div>
-                    <div>Cached input {r.input_cached}</div>
-                    <div>Output (including reasoning) {r.output_tokens}</div>
+                    <div>
+                      {t("Uncached input")} {r.input_uncached}
+                    </div>
+                    <div>
+                      {t("Cached input")} {r.input_cached}
+                    </div>
+                    <div>
+                      {t("Output (including reasoning)")} {r.output_tokens}
+                    </div>
                   </>
                 )}
               </details>
@@ -254,6 +285,7 @@ function Costs({ view, items }: { view: View; items: Usage }) {
   );
 }
 function Traces({ api, path, range, page }: View) {
+  const { t, date, label } = useLocale();
   const [filter, set] = useState("All");
   return (
     <Panel
@@ -279,19 +311,21 @@ function Traces({ api, path, range, page }: View) {
         return (
           <>
             <select
-              aria-label="Outcome"
+              aria-label={t("Outcome")}
               onChange={(e) => set(e.target.value)}
               value={filter}
             >
               {["All", ...new Set(rows.map((r) => r.outcome))].map((x) => (
-                <option key={x}>{x}</option>
+                <option key={x} value={x}>
+                  {x === "All" ? t("All") : label(x)}
+                </option>
               ))}
             </select>
-            {!filtered.length && <p>No matching traces.</p>}
+            {!filtered.length && <p>{t("No matching traces.")}</p>}
             {filtered.map(([id, events]) => (
               <details key={id}>
                 <summary>
-                  {id} · {events.length} events
+                  {id} · {t("{count} events", { count: events.length })}
                 </summary>
                 <Grid
                   page={page}
@@ -302,7 +336,7 @@ function Traces({ api, path, range, page }: View) {
                       date(r.created_at),
                       r.trace_id,
                       r.action,
-                      r.outcome,
+                      label(r.outcome),
                     ])}
                 />
               </details>
@@ -314,6 +348,7 @@ function Traces({ api, path, range, page }: View) {
   );
 }
 export function Content(view: View) {
+  const { t, date, label } = useLocale();
   const { page, path, api, range, session } = view;
   const query = (cursor: number) => ({
     params: { path, query: { ...range, cursor } },
@@ -396,7 +431,7 @@ export function Content(view: View) {
                   ).map((k) => (
                     <details key={k} open>
                       <summary>
-                        {k} · v{r.revision}
+                        {label(k)} · v{r.revision}
                       </summary>
                       <pre>{JSON.stringify(r.draft[k] ?? [], null, 2)}</pre>
                     </details>
@@ -427,7 +462,7 @@ export function Content(view: View) {
                   rows={items.map((r) => [
                     r.name,
                     r.version,
-                    r.enabled ? "Yes" : "No",
+                    t(r.enabled ? "Yes" : "No"),
                     JSON.stringify(r.settings.capabilities ?? []),
                   ])}
                 />
@@ -435,7 +470,7 @@ export function Content(view: View) {
             </Panel>
           )}
           {page === "models" && session.permissions.includes("Use") && (
-            <a href="#trial">Test a route with a trial request →</a>
+            <a href="#trial">{t("Test a route with a trial request →")}</a>
           )}
           {page === "agents" && (
             <Panel
@@ -450,11 +485,11 @@ export function Content(view: View) {
                 <Grid
                   page={page}
                   head={["Task", "Agent", "State", "Version"]}
-                  rows={items.map((t) => [
-                    t.id,
-                    t.agent_id,
-                    t.state,
-                    t.version,
+                  rows={items.map((task) => [
+                    task.id,
+                    task.agent_id,
+                    label(task.state),
+                    task.version,
                   ])}
                 />
               )}

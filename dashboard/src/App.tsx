@@ -1,3 +1,7 @@
+import { SystemSettings } from "./components/SystemSettings";
+import { ValidatedForm } from "./components/shared";
+import { useLocale } from "./locale";
+import type { Message } from "./messages";
 import { useState, useEffect } from "react";
 import { Orbit, LogOut, RefreshCw, ChevronRight, Folder } from "lucide-react";
 import { brand, title } from "./brand";
@@ -15,14 +19,15 @@ const oidc = Boolean(
 );
 const current = () => location.hash.slice(1) || "overview";
 export function App() {
+  const { t, label } = useLocale();
   const [user, set] = useState<Project>(),
-    [error, fail] = useState(""),
+    [error, fail] = useState<Message>(),
     [busy, wait] = useState(false);
   const [selected, go] = useState(current),
     [days, period] = useState(7),
     [time, tick] = useState(Date.now);
   const page = Object.hasOwn(routes, selected) ? (selected as Page) : undefined;
-  const name = page ? routes[page][0] : "Page not found";
+  const name = t(page ? routes[page][0] : "Page not found");
   useEffect(() => {
     const change = () => go(current());
     window.addEventListener("hashchange", change);
@@ -30,9 +35,9 @@ export function App() {
   }, []);
   useEffect(() => {
     document.title = title(
-      !user ? "Sign in" : page === "overview" ? undefined : name,
+      !user ? t("Sign in") : page === "overview" ? undefined : name,
     );
-  }, [user, name]);
+  }, [user, name, t]);
   useEffect(() => {
     if (!oidc) return;
     const controller = new AbortController();
@@ -91,12 +96,13 @@ export function App() {
       <main className="signin">
         <section>
           {logo}
-          <h1>Sign in</h1>
-          <p>Use your organization account to access this project.</p>
-          {error && <p role="alert">{error}</p>}
+          <h1>{t("Sign in")}</h1>
+          <p>{t("Use your organization account to access this project.")}</p>
+          {error && <p role="alert">{t(error)}</p>}
           <a className="primary" href="/auth/login">
-            Sign in with your organization
+            {t("Sign in with your organization")}
           </a>
+          <SystemSettings />
         </section>
       </main>
     );
@@ -105,15 +111,15 @@ export function App() {
       <main className="signin">
         <section>
           {logo}
-          <h1>Sign in</h1>
-          <p>Connect to a project with your identity token.</p>
-          <form
+          <h1>{t("Sign in")}</h1>
+          <p>{t("Connect to a project with your identity token.")}</p>
+          <ValidatedForm
             autoComplete="off"
             onSubmit={async (e) => {
               e.preventDefault();
               if (busy) return;
               wait(true);
-              fail("");
+              fail(undefined);
               const values = new FormData(e.currentTarget),
                 path = {
                   org: String(values.get("org")),
@@ -135,22 +141,23 @@ export function App() {
             }}
           >
             <label>
-              Organization ID
+              {t("Organization ID")}
               <input required name="org" pattern="[0-9a-fA-F\-]{36}" />
             </label>
             <label>
-              Project ID
+              {t("Project ID")}
               <input required name="project" pattern="[0-9a-fA-F\-]{36}" />
             </label>
             <label>
-              Identity token
+              {t("Identity token")}
               <input type="password" autoComplete="off" required name="token" />
             </label>
-            {error && <p role="alert">{error}</p>}
+            {error && <p role="alert">{t(error)}</p>}
             <button className="primary" disabled={busy}>
-              {busy ? "Connecting…" : "Sign in"}
+              {t(busy ? "Connecting…" : "Sign in")}
             </button>
-          </form>
+          </ValidatedForm>
+          <SystemSettings />
         </section>
       </main>
     );
@@ -167,41 +174,44 @@ export function App() {
             return (
               <div key={key}>
                 {key === "overview" ? (
-                  <small>Monitor</small>
+                  <small>{t("Monitor")}</small>
                 ) : key === "models" ? (
-                  <small>Gateway</small>
+                  <small>{t("Gateway")}</small>
                 ) : key === "access" ? (
-                  <small>Administration</small>
+                  <small>{t("Administration")}</small>
                 ) : null}
                 <a
                   href={"#" + key}
                   aria-current={page === key ? "page" : undefined}
                 >
                   <Icon size={17} />
-                  {name}
+                  {t(name)}
                 </a>
               </div>
             );
           })}
         </nav>
         <button className="logout" onClick={logout}>
-          <LogOut size={16} /> Sign out
+          <LogOut size={16} /> {t("Sign out")}
         </button>
       </aside>
       <main>
         <header>
           <Folder size={17} />
-          <span title={user.path.project}>{session.name}</span>
-          <ChevronRight size={14} />
-          {name}
-          <b>{session.role}</b>
+          <span className="project-name" title={user.path.project}>
+            {session.name}
+          </span>
+          <ChevronRight className="breadcrumb" size={14} />
+          <span className="breadcrumb">{name}</span>
+          <b>{label(session.role)}</b>
+          <SystemSettings />
         </header>
         <article>
           <div className="row">
             <h1>{name}</h1>
             {page !== "reconciliation" && (
               <select
-                aria-label="Time range"
+                aria-label={t("Time range")}
                 value={days}
                 onChange={(e) => {
                   period(Number(e.target.value));
@@ -210,22 +220,26 @@ export function App() {
               >
                 {[1, 7, 30, 90].map((d) => (
                   <option key={d} value={d}>
-                    Last {d === 1 ? "24 hours" : d + " days"}
+                    {d === 1
+                      ? t("Last 24 hours")
+                      : t("Last {days} days", { days: d })}
                   </option>
                 ))}
               </select>
             )}
-            <button aria-label="Refresh" onClick={refresh}>
+            <button aria-label={t("Refresh")} onClick={refresh}>
               <RefreshCw size={16} />
             </button>
           </div>
           {!page ? (
             <p>
-              Return to <a href="#overview">{brand}</a>
+              {t("Return to")} <a href="#overview">{brand}</a>
             </p>
           ) : !session.permissions.includes(routes[page][2]) ? (
             <section role="alert">
-              Access denied. This page requires {routes[page][2]} permission.
+              {t("Access denied. This page requires {permission} permission.", {
+                permission: label(routes[page][2]),
+              })}
             </section>
           ) : (
             <Content

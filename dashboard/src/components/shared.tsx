@@ -1,11 +1,69 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Failure, type Project } from "../api/client";
+import { useLocale } from "../locale";
+import type { Message } from "../messages";
+import { SystemSettings } from "./SystemSettings";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
+import { Failure, failureMessage, type Project } from "../api/client";
 import { routes, type Page } from "../routes";
 export type View = Project & {
   page: Page;
   range: { since: number; until: number };
   refresh: () => void;
 };
+
+// Keep the browser's constraint checks, but render their messages in the selected language.
+const fieldNames: Record<string, Message> = {
+  org: "Organization ID",
+  project: "Project ID",
+  token: "Identity token",
+  key: "Project key",
+  alias: "Model alias",
+  message: "Message",
+  reason: "Reason",
+};
+export function ValidatedForm({ children, ...props }: ComponentProps<"form">) {
+  const { t } = useLocale();
+  const [invalid, setInvalid] = useState<{
+    field: Message;
+    mismatch: boolean;
+  }>();
+  return (
+    <form
+      {...props}
+      onInvalid={(event) => {
+        event.preventDefault();
+        const first = event.currentTarget.querySelector<
+          HTMLInputElement | HTMLTextAreaElement
+        >(":invalid");
+        if (first) {
+          first.focus();
+          setInvalid({
+            field: fieldNames[first.name],
+            mismatch: first.validity.patternMismatch,
+          });
+        }
+      }}
+      onInput={() => setInvalid(undefined)}
+    >
+      {children}
+      {invalid && (
+        <p role="alert">
+          {t(
+            invalid.mismatch
+              ? "Enter a valid {field}."
+              : "{field} is required.",
+            { field: t(invalid.field) },
+          )}
+        </p>
+      )}
+    </form>
+  );
+}
 
 export function Panel<T>({
   load,
@@ -14,8 +72,9 @@ export function Panel<T>({
 }: {
   load: () => Promise<T>;
   children: (data: T) => ReactNode;
-  label: string;
+  label: Message;
 }) {
+  const { t } = useLocale();
   const [data, set] = useState<T>(),
     [error, fail] = useState<Error>(),
     [attempt, retry] = useState(0);
@@ -34,22 +93,22 @@ export function Panel<T>({
     };
   }, [attempt]);
   return (
-    <section aria-label={label}>
-      <h2>{label}</h2>
+    <section aria-label={t(label)}>
+      <h2>{t(label)}</h2>
       {error ? (
         <div role="alert">
-          {error.message}{" "}
+          {t(failureMessage(error))}{" "}
           <button
             onClick={() => {
               fail(undefined);
               retry(attempt + 1);
             }}
           >
-            Retry
+            {t("Retry")}
           </button>
         </div>
       ) : data === undefined ? (
-        <p role="status">Loading…</p>
+        <p role="status">{t("Loading…")}</p>
       ) : (
         children(data)
       )}
@@ -75,17 +134,18 @@ export function Grid({
   rows,
   page,
 }: {
-  head: string[];
+  head: (Message | "")[];
   rows: ReactNode[][];
   page: Page;
 }) {
+  const { t } = useLocale();
   return rows.length ? (
     <div className="scroll">
       <table>
         <thead>
           <tr>
             {head.map((x) => (
-              <th key={x}>{x}</th>
+              <th key={x}>{x && t(x)}</th>
             ))}
           </tr>
         </thead>
@@ -101,7 +161,7 @@ export function Grid({
       </table>
     </div>
   ) : (
-    <p className="empty">{routes[page][3]}</p>
+    <p className="empty">{t(routes[page][3])}</p>
   );
 }
 export function Confirm({
@@ -115,14 +175,15 @@ export function Confirm({
   run: (reason: string) => Promise<string | void>;
   done: () => void;
 }) {
+  const { t } = useLocale();
   const ref = useRef<HTMLDialogElement>(null);
   const [busy, wait] = useState(false),
-    [error, fail] = useState(""),
+    [error, fail] = useState<Message>(),
     [secret, show] = useState("");
   function close() {
     ref.current?.close();
     show("");
-    fail("");
+    fail(undefined);
     if (secret) done();
   }
   return (
@@ -140,18 +201,18 @@ export function Confirm({
       >
         {secret ? (
           <>
-            <h2>Save your key now</h2>
-            <p>This is the only time it will appear.</p>
+            <h2>{t("Save your key now")}</h2>
+            <p>{t("This is the only time it will appear.")}</p>
             <code>{secret}</code>
-            <button onClick={close}>Saved securely</button>
+            <button onClick={close}>{t("Saved securely")}</button>
           </>
         ) : (
-          <form
+          <ValidatedForm
             onSubmit={async (e) => {
               e.preventDefault();
               if (busy) return;
               wait(true);
-              fail("");
+              fail(undefined);
               const reason = String(
                 new FormData(e.currentTarget).get("reason"),
               );
@@ -164,9 +225,10 @@ export function Confirm({
                 }
               } catch (e) {
                 fail(
-                  e instanceof Failure
-                    ? e.message
-                    : "Unable to confirm. Check the current state.",
+                  failureMessage(
+                    e,
+                    "Unable to confirm. Check the current state.",
+                  ),
                 );
               } finally {
                 wait(false);
@@ -176,22 +238,22 @@ export function Confirm({
             <h2>{label}</h2>
             <p>{impact}</p>
             <label>
-              Reason
+              {t("Reason")}
               <input name="reason" required maxLength={256} />
             </label>
-            {error && <p role="alert">{error}</p>}
+            {error && <p role="alert">{t(error)}</p>}
             <div className="row">
               <button type="button" disabled={busy} onClick={close}>
-                Cancel
+                {t("Cancel")}
               </button>
               <button disabled={busy || !!error} className="primary">
-                Confirm
+                {t("Confirm")}
               </button>
             </div>
-          </form>
+          </ValidatedForm>
         )}
+        {error && <SystemSettings />}
       </dialog>
     </>
   );
 }
-export const date = (s: string) => new Date(s).toLocaleString();
