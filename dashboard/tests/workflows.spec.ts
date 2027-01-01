@@ -977,7 +977,11 @@ test("T25H Responses trial omits cookies, disables storage and displays output b
 }) => {
   await login(page, "Developer");
   await page.getByRole("link", { name: "Trial request" }).click();
+  await page.setViewportSize({ width: 320, height: 720 });
   await page.getByLabel("API endpoint").selectOption("responses");
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(320);
   await page
     .context()
     .addCookies([{ name: "session", value: "not-for-data", url: page.url() }]);
