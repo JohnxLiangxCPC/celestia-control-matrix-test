@@ -29,7 +29,15 @@ impl Ledger {
     }
 
     pub async fn reserve(&self, h: &Hold, at_unix: i64) -> ResultDb<Uuid> {
-        if h.estimate <= Amount::ZERO {
+        self.reserve_model(h, at_unix, 0).await
+    }
+    pub async fn reserve_model(
+        &self,
+        h: &Hold,
+        at_unix: i64,
+        token_ceiling: i64,
+    ) -> ResultDb<Uuid> {
+        if h.estimate <= Amount::ZERO || token_ceiling < 0 {
             return Err(Error::Invalid);
         }
         let mut tx = self.tenant.begin(&self.pool).await?;
@@ -42,13 +50,40 @@ impl Ledger {
             tx.commit().await?;
             return Ok(id);
         }
+        // Use one shared counter and spending window across rotations. A rejected
+        // reservation also rolls back its minute allocation.
+        let mut subject = h.key;
+        let mut required_window: Option<Uuid> = None;
+        if let Some(key)=h.key && let Some(row)=sqlx::query(
+            "SELECT coalesce(parent_key,key_id) AS root,budget_window,rpm IS NOT NULL OR tpm IS NOT NULL AS limited,
+             paused OR revoked_at IS NOT NULL OR expires_at<=to_timestamp($2::bigint)
+             OR (team_id IS NOT NULL AND NOT EXISTS(SELECT FROM celestia.team_projects t WHERE t.team_id=k.team_id AND k.principal=ANY(t.members))) AS blocked
+             FROM celestia.api_keys k WHERE key_id=$1")
+             .bind(key).bind(at_unix).fetch_optional(&mut *tx).await? {
+            if row.try_get::<bool,_>("blocked")?{return Err(Error::Exhausted)}
+            subject=Some(row.try_get("root")?);
+            required_window=row.try_get("budget_window")?;
+            if row.try_get::<bool,_>("limited")?{
+                let updated=sqlx::query("UPDATE celestia.api_keys SET minute=$2,
+                    requests=CASE WHEN minute=$2 THEN requests+1 ELSE 1 END,
+                    tokens=CASE WHEN minute=$2 THEN tokens+$3 ELSE $3 END
+                    WHERE key_id=$1 AND (minute IS NULL OR minute<=$2)
+                      AND (rpm IS NULL OR minute IS DISTINCT FROM $2 OR requests<rpm)
+                      AND (tpm IS NULL OR ($3>0 AND (CASE WHEN minute=$2 THEN tokens ELSE 0 END)+$3<=tpm))")
+                    .bind(subject).bind(at_unix.div_euclid(60)).bind(token_ceiling).execute(&mut *tx).await?;
+                if updated.rows_affected()!=1{return Err(Error::RateLimited)}
+            }
+        }
         let windows:Vec<Uuid>=sqlx::query_scalar("SELECT w.window_id FROM celestia.budget_windows w
             JOIN celestia.price_versions p ON p.currency=w.currency AND p.rate_id=$1
             WHERE to_timestamp($2::bigint)>=p.effective_from AND to_timestamp($2::bigint)<p.effective_until
               AND to_timestamp($2::bigint)>=w.starts_at AND to_timestamp($2::bigint)<w.ends_at
               AND (w.rank<2 OR (w.rank=2 AND w.subject_id=$3) OR (w.rank=3 AND w.subject_id=$4))
             ORDER BY w.rank,w.window_id FOR UPDATE OF w")
-            .bind(&h.rate).bind(at_unix).bind(h.key).bind(h.task).fetch_all(&mut *tx).await?;
+            .bind(&h.rate).bind(at_unix).bind(subject).bind(h.task).fetch_all(&mut *tx).await?;
+        if required_window.is_some_and(|w| !windows.contains(&w)) {
+            return Err(Error::Exhausted);
+        }
         if windows.len() < 2 {
             return Err(Error::Missing);
         }

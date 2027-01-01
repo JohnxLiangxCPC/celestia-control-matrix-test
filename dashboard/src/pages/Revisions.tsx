@@ -5,10 +5,15 @@ import { base, failureMessage, read, type Result } from "../api/client";
 import { Confirm, Grid, Panel, collect, type View } from "../components/shared";
 
 type Current = Result<"getProjectsProjectCurrent">;
-function Editor({ draft, revision, view }: { view: View } & Current) {
+export function Editor({
+  draft,
+  revision,
+  view,
+  initial,
+}: { view: View; initial?: Current["draft"] } & Current) {
   const { api, path, refresh, session } = view;
   const { t } = useLocale();
-  const [text, set] = useState(JSON.stringify(draft, null, 2)),
+  const [text, set] = useState(JSON.stringify(initial ?? draft, null, 2)),
     [valid, mark] = useState(""),
     [message, show] = useState<Message>();
   let parsed: Current["draft"] | undefined;

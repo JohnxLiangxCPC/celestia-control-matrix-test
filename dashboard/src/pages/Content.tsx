@@ -1,10 +1,18 @@
 import { useLocale } from "../locale";
+import { UsersPage } from "./Users";
+import { Projects } from "./Projects";
+import { Teams } from "./Teams";
+import { Providers } from "./Providers";
+import { Personal } from "./Developer";
+import { Catalog } from "./Developer";
+import { Guide } from "./Developer";
 import { Deliveries } from "./Deliveries";
 import { Budgets } from "./Budgets";
 import { useState } from "react";
 import { base, read, type Result } from "../api/client";
 import { Grid, Panel, collect, type View } from "../components/shared";
 import { Access, Trial } from "./Access";
+import { Models } from "./Models";
 import { Revisions } from "./Revisions";
 import { Reconciliation } from "./Reconciliation";
 
@@ -354,6 +362,20 @@ export function Content(view: View) {
     params: { path, query: { ...range, cursor } },
   });
   switch (page) {
+    case "guide":
+      return <Guide {...view} />;
+    case "catalog":
+      return <Catalog {...view} />;
+    case "personal":
+      return <Personal {...view} />;
+    case "providers":
+      return <Providers {...view} />;
+    case "teams":
+      return <Teams {...view} />;
+    case "projects":
+      return <Projects {...view} />;
+    case "users":
+      return <UsersPage {...view} />;
     case "reconciliation":
       return <Reconciliation {...view} />;
     case "access":
@@ -468,6 +490,9 @@ export function Content(view: View) {
                 />
               )}
             </Panel>
+          )}
+          {page === "models" && session.permissions.includes("Publish") && (
+            <Models view={view} />
           )}
           {page === "models" && session.permissions.includes("Use") && (
             <a href="#trial">{t("Test a route with a trial request →")}</a>

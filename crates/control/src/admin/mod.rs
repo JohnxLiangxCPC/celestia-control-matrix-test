@@ -21,6 +21,13 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
+type ProviderReply = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<Value, StatusCode>> + Send>,
+>;
+type ProviderHandler = dyn Fn(Option<(Value, i64)>) -> ProviderReply + Send + Sync;
+#[derive(Clone)]
+pub struct ProviderAccess(pub Arc<ProviderHandler>);
+
 pub struct Management {
     pub idp: IdentityProvider,
     pub registry: Registry,
@@ -83,6 +90,7 @@ struct Session<'a> {
     scope: Tenant,
     actor: Uuid,
     role: Role,
+    providers: Option<axum::Extension<ProviderAccess>>,
 }
 impl Session<'_> {
     fn require(&self, permission: Permission) -> Result<()> {
@@ -112,6 +120,7 @@ async fn handle(
     method: Method,
     headers: HeaderMap,
     Query(page): Query<Page>,
+    providers: Option<axum::Extension<ProviderAccess>>,
     body: Bytes,
 ) -> Result<Response> {
     let token = headers
@@ -141,9 +150,18 @@ async fn handle(
         scope,
         actor,
         role,
+        providers,
     };
     let response = if method == Method::GET {
-        session.list(parts, page).await?
+        if parts == ["provider-access"] {
+            session.require(Permission::Members)?;
+            match session.providers {
+                Some(axum::Extension(access)) => (access.0)(None).await.map_err(Error)?,
+                None => json!({"data":[]}),
+            }
+        } else {
+            session.list(parts, page).await?
+        }
     } else if method == Method::POST || method == Method::PATCH {
         let input: Value = serde_json::from_slice(&body).map_err(|_| INVALID)?;
         session.write(&method, parts, &input, &headers).await?

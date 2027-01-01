@@ -28,7 +28,7 @@ pub(crate) struct Endpoint {
     uri: Uri,
     tls: TlsConnector,
     name: ServerName<'static>,
-    token: HeaderValue,
+    token: Option<HeaderValue>,
     idle: Pool,
     pub(crate) health: super::health::Health,
 }
@@ -38,11 +38,12 @@ impl Endpoint {
         self.config.required_alias.as_deref()
     }
     pub(crate) fn supports(&self, responses: bool, payload: &Value) -> bool {
-        self.format.is_none_or(|f| {
-            responses
-                && f.request(payload, &self.config.model, self.config.output_ceiling)
-                    .is_ok()
-        })
+        (!self.config.managed || self.credential().is_ok())
+            && self.format.is_none_or(|f| {
+                responses
+                    && f.request(payload, &self.config.model, self.config.output_ceiling)
+                        .is_ok()
+            })
     }
     pub(crate) fn storage(&self) -> bool {
         self.config
@@ -86,12 +87,6 @@ impl Endpoint {
         .map_err(|_| Error::Invalid)?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let credential = std::fs::read_to_string(&config.key_file).map_err(|_| Error::Invalid)?;
-        let secret = credential.trim_end_matches(['\r', '\n']);
-        if secret.is_empty() || secret.len() > 4096 || !secret.bytes().all(|c| c.is_ascii_graphic())
-        {
-            return Err(Error::Invalid);
-        }
         let format = match config.adapter.as_str() {
             "openai_compatible" => None,
             "anthropic" => Some(Format::Anthropic),
@@ -101,13 +96,16 @@ impl Endpoint {
         if format.is_some() && config.storage_deployment.is_some() {
             return Err(Error::Invalid);
         }
-        let mut token = if format.is_some() {
-            HeaderValue::from_str(secret)
+        let token = if config.managed {
+            None
         } else {
-            HeaderValue::from_str(&format!("Bearer {secret}"))
-        }
-        .map_err(|_| Error::Invalid)?;
-        token.set_sensitive(true);
+            let credential =
+                std::fs::read_to_string(&config.key_file).map_err(|_| Error::Invalid)?;
+            Some(super::managed::header(
+                &config,
+                credential.trim_end_matches(['\r', '\n']),
+            )?)
+        };
         Ok(Self {
             config,
             format,
@@ -121,7 +119,23 @@ impl Endpoint {
     }
 
     pub fn timeout(&self) -> Duration {
-        Duration::from_secs(self.config.timeout_secs)
+        Duration::from_secs(if self.config.managed {
+            super::managed::read(&self.config)
+                .ok()
+                .flatten()
+                .map_or(1, |v| v.timeout)
+        } else {
+            self.config.timeout_secs
+        })
+    }
+    fn credential(&self) -> Result<HeaderValue> {
+        if let Some(v) = &self.token {
+            return Ok(v.clone());
+        }
+        let record = super::managed::read(&self.config)?
+            .filter(|v| v.enabled)
+            .ok_or(Error::Offline)?;
+        super::managed::header(&self.config, &record.credential)
     }
 
     // Only return a connection after validating the receipt and consuming the body.
@@ -172,12 +186,13 @@ impl Endpoint {
         } else {
             request
         };
+        let token = self.credential()?;
         let request = match self.format {
-            None => request.header("authorization", self.token.clone()),
+            None => request.header("authorization", token),
             Some(Format::Anthropic) => request
-                .header("x-api-key", self.token.clone())
+                .header("x-api-key", token)
                 .header("anthropic-version", "2023-06-01"),
-            Some(Format::Gemini) => request.header("x-goog-api-key", self.token.clone()),
+            Some(Format::Gemini) => request.header("x-goog-api-key", token),
         }
         .header("host", self.uri.authority().ok_or(Error::Invalid)?.as_str())
         .header("content-type", "application/json")

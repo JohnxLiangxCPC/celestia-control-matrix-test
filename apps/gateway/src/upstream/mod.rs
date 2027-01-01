@@ -3,6 +3,7 @@ pub(crate) mod background;
 mod health;
 pub(crate) mod history;
 pub(crate) mod hosted;
+pub(crate) mod managed;
 mod pool;
 mod relay;
 pub(crate) mod remote;
@@ -42,6 +43,8 @@ struct Binding {
     origin: String,
     ca_file: PathBuf,
     key_file: PathBuf,
+    #[serde(default)]
+    managed: bool,
     input_ceiling: u32,
     output_ceiling: u32,
     timeout_secs: u64,
@@ -176,6 +179,7 @@ pub async fn router<C: Clock + Send + Sync + 'static>(
         org: cfg.org,
         project: cfg.project,
     };
+    managed::validate(&cfg)?;
     let mut tools = remote::registered(&cfg.bindings)?;
     if cfg.bindings.iter().any(|b| b.hosted.enabled()) {
         if cfg.bindings.iter().any(|b| {

@@ -106,6 +106,7 @@ pub enum Error {
     Missing,
     Conflict,
     Exhausted,
+    RateLimited,
     Invalid,
 }
 impl From<sqlx::Error> for Error {

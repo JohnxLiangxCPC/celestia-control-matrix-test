@@ -10,62 +10,215 @@ import {
   ValidatedForm,
   type View,
 } from "../components/shared";
-export function Access({ session, api, path, refresh, page }: View) {
-  const { t, date, label } = useLocale();
+import { getTeams, type Team } from "./Teams";
+import { getUsers, type Member } from "./Users";
+function IssueForm({
+  view: { api, path, session, refresh },
+  teams,
+  users,
+}: {
+  view: View;
+  teams: Team[];
+  users: Member[];
+}) {
+  const { t, label } = useLocale();
+  const [grant, set] = useState("model:review"),
+    [principal, select] = useState(session.actor),
+    [team, restrict] = useState(""),
+    [hours, lifetime] = useState(24),
+    [rpm, rates] = useState(""),
+    [tpm, tokens] = useState(""),
+    [budget, amount] = useState(""),
+    [currency, unit] = useState("USD");
+  const members = teams.find((x) => x.id === team)?.members;
+  const choices = users.filter(
+    (u) =>
+      (u.is_owner ||
+        ["admin", "developer", "service"].includes(u.role ?? "")) &&
+      (!members || members.includes(u.id)),
+  );
+  const valid =
+    !!principal &&
+    (!members || members.includes(principal)) &&
+    Number.isInteger(hours) &&
+    hours > 0 &&
+    hours <= 8760 &&
+    [rpm, tpm].every(
+      (x) => !x || (/^[1-9]\d*$/.test(x) && Number(x) <= 2147483647),
+    ) &&
+    (!budget ||
+      (/^\d{1,18}(\.\d{1,12})?$/.test(budget) &&
+        Number(budget) > 0 &&
+        /^[A-Z]{3}$/.test(currency))) &&
+    grant
+      .split(",")
+      .every((g) => /^(model|agent|tool):[^*\s]+$/.test(g.trim()));
+  return (
+    <>
+      <p>{session.permissions.map(label).join(" · ")}</p>
+      <div className="controls">
+        {teams.length > 0 && (
+          <label>
+            {t("Restrict to team")}
+            <select
+              value={team}
+              onChange={(e) => {
+                restrict(e.target.value);
+                select(e.target.value ? "" : session.actor);
+              }}
+            >
+              <option value="">{t("None")}</option>
+              {teams.map((x) => (
+                <option key={x.id} value={x.id}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {users.length > 0 && (
+          <label>
+            {t("Key owner")}
+            <select value={principal} onChange={(e) => select(e.target.value)}>
+              <option value="">—</option>
+              {choices.map((x) => (
+                <option key={x.id} value={x.id}>
+                  {x.subject}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          {t("Grants for new keys")}
+          <input value={grant} onChange={(e) => set(e.target.value)} />
+        </label>
+        <label>
+          {t("Lifetime in hours")}
+          <input
+            type="number"
+            min="1"
+            max="8760"
+            value={hours || ""}
+            onChange={(e) => lifetime(Number(e.target.value))}
+          />
+        </label>
+        <label>
+          {t("Key budget")}
+          <input
+            inputMode="decimal"
+            value={budget}
+            onChange={(e) => amount(e.target.value)}
+          />
+        </label>
+        <label>
+          {t("Currency")}
+          <input
+            maxLength={3}
+            value={currency}
+            onChange={(e) => unit(e.target.value.toUpperCase())}
+          />
+        </label>
+        <label>
+          {t("Requests per minute")}
+          <input
+            type="number"
+            min="1"
+            value={rpm}
+            onChange={(e) => rates(e.target.value)}
+          />
+        </label>
+        <label>
+          {t("Tokens per minute")}
+          <input
+            type="number"
+            min="1"
+            value={tpm}
+            onChange={(e) => tokens(e.target.value)}
+          />
+        </label>
+      </div>
+      <p>
+        {t(
+          "Empty limits inherit project controls. Token limits reserve the input and output ceilings for each model attempt.",
+        )}
+      </p>
+      {valid ? (
+        <Confirm
+          label={t("Issue key")}
+          impact={t("Grant {grant} to {actor} for {hours} hours.", {
+            grant,
+            actor:
+              choices.find((x) => x.id === principal)?.subject ?? principal,
+            hours,
+          })}
+          done={refresh}
+          run={async (reason) =>
+            (
+              await read(
+                api.POST(`${base}/keys`, {
+                  params: {
+                    path,
+                    header: { "Idempotency-Key": crypto.randomUUID() },
+                  },
+                  body: {
+                    principal,
+                    permissions: grant.split(",").map((s) => s.trim()),
+                    expires_ms: Date.now() + hours * 3600000,
+                    reason,
+                    confirm: true,
+                    limits: {
+                      team_id: team || undefined,
+                      rpm: rpm ? Number(rpm) : undefined,
+                      tpm: tpm ? Number(tpm) : undefined,
+                      ...(budget ? { budget, currency } : {}),
+                    },
+                  },
+                }),
+              )
+            ).key ?? undefined
+          }
+        />
+      ) : (
+        <p role="alert">{t("Check the values and try again.")}</p>
+      )}
+    </>
+  );
+}
+export function Access(view: View) {
+  const { session, api, path, refresh, page } = view;
+  const { t, date } = useLocale();
   const [horizon, filter] = useState(0);
   const [tick, advance] = useState(() => performance.now());
   useEffect(() => {
     const timer = setInterval(() => advance(performance.now()), 15000);
     return () => clearInterval(timer);
   }, []);
-  const [grant, set] = useState("model:review");
-  const newKey = (reason: string, principal: string) => ({
-    reason,
-    confirm: true,
-    principal,
-    expires_ms: Date.now() + 86400000,
-    permissions: grant.split(",").map((s) => s.trim()),
-  });
   return (
     <>
-      <section>
-        <h2>{t("Effective permissions")}</h2>
-        <p>{session.permissions.map(label).join(" · ")}</p>
-        <label>
-          {t("Grants for new keys")}
-          <input value={grant} onChange={(e) => set(e.target.value)} />
-        </label>
-        <div className="row">
-          <p>{t("Valid for 24 hours")}</p>
-          <Confirm
-            label={t("Issue key")}
-            impact={t("Grant {grant} to {actor} for 24 hours.", {
-              grant,
-              actor: session.actor,
-            })}
-            run={async (reason) =>
-              (
-                await read(
-                  api.POST(`${base}/keys`, {
-                    params: {
-                      path,
-                      header: { "Idempotency-Key": crypto.randomUUID() },
-                    },
-                    body: newKey(reason, session.actor),
-                  }),
-                )
-              ).key ?? undefined
-            }
-            done={refresh}
-          />
-        </div>
-      </section>
+      {page !== "personal" && (
+        <Panel
+          label="Effective permissions"
+          load={() =>
+            session.permissions.includes("Members")
+              ? Promise.all([getUsers(view), getTeams(view)])
+              : Promise.resolve<[Member[], Team[]]>([[], []])
+          }
+        >
+          {([users, teams]) => (
+            <IssueForm view={view} users={users} teams={teams} />
+          )}
+        </Panel>
+      )}
       <Panel
-        label="Project keys"
+        label={page === "personal" ? "My keys" : "Project keys"}
         load={async () =>
           collect(async (cursor) => {
             const result = await read(
-              api.GET(`${base}/keys`, { params: { path, query: { cursor } } }),
+              api.GET(
+                page === "personal" ? `${base}/my-keys` : `${base}/keys`,
+                { params: { path, query: { cursor } } },
+              ),
             );
             const received = performance.now();
             return {
@@ -78,6 +231,7 @@ export function Access({ session, api, path, refresh, page }: View) {
         {(keys) => {
           const timed = keys.map((k) => ({
             ...k,
+            remaining_budget: k.remaining,
             remaining:
               Date.parse(k.expires_at) -
               Date.parse(k.server_time) -
@@ -87,6 +241,8 @@ export function Access({ session, api, path, refresh, page }: View) {
             .filter(
               (k) =>
                 !k.revoked_at &&
+                !k.paused &&
+                !k.rotated &&
                 k.remaining > 0 &&
                 k.remaining <= (horizon || 7) * 86400000,
             )
@@ -124,7 +280,16 @@ export function Access({ session, api, path, refresh, page }: View) {
               ) : (
                 <Grid
                   page={page}
-                  head={["Prefix", "Expires", "Status", "Actions"]}
+                  head={[
+                    "Prefix",
+                    "Expires",
+                    "Status",
+                    "Owner and grants",
+                    "Minute limits",
+                    "Remaining budget",
+                    "Attempts and charges",
+                    "Actions",
+                  ]}
                   rows={(horizon ? soon : timed).map((k) => {
                     const p = { ...path, id: k.id },
                       header = { "If-Match": '"' + k.version + '"' },
@@ -147,6 +312,10 @@ export function Access({ session, api, path, refresh, page }: View) {
                         t("Revoked")
                       ) : !active ? (
                         t("Expired")
+                      ) : k.paused ? (
+                        t("Paused")
+                      ) : k.rotated ? (
+                        t("Rotated")
                       ) : k.remaining <= (horizon || 7) * 86400000 ? (
                         <strong>
                           {t("Expires in {time}", { time: countdown })}
@@ -154,39 +323,80 @@ export function Access({ session, api, path, refresh, page }: View) {
                       ) : (
                         t("Active")
                       ),
+                      <span>
+                        {k.principal} {k.team_id} · {k.permissions?.join(", ")}
+                      </span>,
+                      `RPM ${k.rpm ?? "—"} · TPM ${k.tpm ?? "—"}`,
+                      k.budget
+                        ? `${k.remaining_budget} / ${k.budget} ${k.currency}`
+                        : "—",
+                      [
+                        k.attempts ?? 0,
+                        ...Object.entries(k.charges ?? {}).map(
+                          ([currency, amount]) => amount + " " + currency,
+                        ),
+                      ].join(" · "),
                       active && (
                         <div className="row">
-                          <Confirm
-                            label={t("Rotate")}
-                            impact={t(
-                              "Replace {prefix} immediately with grants {grant} for {principal}.",
-                              {
+                          {page !== "personal" && !k.rotated && (
+                            <Confirm
+                              label={t(k.paused ? "Resume" : "Pause")}
+                              impact={t("Update access for {prefix}.", {
                                 prefix: k.prefix,
-                                grant,
-                                principal: k.principal,
-                              },
-                            )}
-                            done={refresh}
-                            run={async (reason) =>
-                              (
+                              })}
+                              done={refresh}
+                              run={async (reason) => {
                                 await read(
-                                  api.POST(`${base}/keys/{id}/rotate`, {
-                                    params: {
-                                      path: p,
-                                      header: {
-                                        ...header,
-                                        "Idempotency-Key": crypto.randomUUID(),
-                                      },
-                                    },
+                                  api.POST(`${base}/keys/{id}/pause`, {
+                                    params: { path: p, header },
                                     body: {
-                                      ...newKey(reason, k.principal),
-                                      grace_ms: 0,
+                                      reason,
+                                      confirm: true,
+                                      paused: !k.paused,
                                     },
                                   }),
-                                )
-                              ).key ?? undefined
-                            }
-                          />
+                                );
+                              }}
+                            />
+                          )}
+                          {!k.paused && !k.rotated && (
+                            <Confirm
+                              label={t("Rotate")}
+                              impact={t(
+                                "Replace {prefix} immediately with grants {grant} for {principal}.",
+                                {
+                                  prefix: k.prefix,
+                                  grant: k.permissions?.join(", ") ?? "—",
+                                  principal: k.principal,
+                                },
+                              )}
+                              done={refresh}
+                              run={async (reason) =>
+                                (
+                                  await read(
+                                    api.POST(`${base}/keys/{id}/rotate`, {
+                                      params: {
+                                        path: p,
+                                        header: {
+                                          ...header,
+                                          "Idempotency-Key":
+                                            crypto.randomUUID(),
+                                        },
+                                      },
+                                      body: {
+                                        reason,
+                                        confirm: true,
+                                        principal: k.principal,
+                                        permissions: k.permissions,
+                                        expires_ms: Date.parse(k.expires_at),
+                                        grace_ms: 0,
+                                      },
+                                    }),
+                                  )
+                                ).key ?? undefined
+                              }
+                            />
+                          )}
                           <Confirm
                             label={t("Revoke")}
                             impact={t(
@@ -219,6 +429,8 @@ export function Access({ session, api, path, refresh, page }: View) {
 export function Trial() {
   const { t } = useLocale();
   const [message, edit] = useState<string>();
+  const [responses, choose] = useState(false),
+    [tokens, record] = useState<number>();
   const [error, fail] = useState<Message>();
   const [reply, show] = useState(""),
     [busy, wait] = useState(false);
@@ -232,26 +444,77 @@ export function Trial() {
           if (busy) return;
           wait(true);
           show("");
+          record(undefined);
           fail(undefined);
           const form = new FormData(e.currentTarget);
           try {
-            const res = await fetch("/v1/chat/completions", {
-              method: "POST",
-              cache: "no-store",
-              redirect: "error",
-              headers: {
-                Authorization: "Bearer " + form.get("key"),
-                "Content-Type": "application/json",
+            const res = await fetch(
+              responses ? "/v1/responses" : "/v1/chat/completions",
+              {
+                credentials: "omit",
+                method: "POST",
+                cache: "no-store",
+                redirect: "error",
+                headers: {
+                  Authorization: "Bearer " + form.get("key"),
+                  "Content-Type": "application/json",
+                },
+                body: JSON.stringify(
+                  responses
+                    ? {
+                        model: form.get("alias"),
+                        input: form.get("message"),
+                        store: false,
+                        max_output_tokens: 64,
+                      }
+                    : {
+                        model: form.get("alias"),
+                        messages: [
+                          { role: "user", content: form.get("message") },
+                        ],
+                      },
+                ),
               },
-              body: JSON.stringify({
-                model: form.get("alias"),
-                messages: [{ role: "user", content: form.get("message") }],
-              }),
-            });
-            if (!res.ok) throw new Failure(res.status);
+            );
+            if (!res.ok) {
+              if (res.status === 401)
+                return fail("This key is invalid or expired.");
+              if (res.status === 403)
+                return fail("The key does not have access to this model.");
+              if (
+                res.status === 429 &&
+                (await res.json().catch(() => null))?.error?.code ===
+                  "budget_exceeded"
+              )
+                return fail("The available budget is insufficient.");
+              throw new Failure(res.status);
+            }
             const data = await res.json();
-            const text = data?.choices?.[0]?.message?.content;
-            if (typeof text === "string") show(text);
+            const texts: string[] = [];
+            if (responses && Array.isArray(data?.output)) {
+              for (const item of data.output) {
+                if (
+                  item?.type !== "message" ||
+                  item.role !== "assistant" ||
+                  !Array.isArray(item.content)
+                )
+                  continue;
+                for (const part of item.content)
+                  if (
+                    part?.type === "output_text" &&
+                    typeof part.text === "string"
+                  )
+                    texts.push(part.text);
+              }
+              if (data.status === "incomplete")
+                fail("The model returned an incomplete response.");
+            }
+            const text = responses
+              ? texts.join("")
+              : data?.choices?.[0]?.message?.content;
+            if (Number.isSafeInteger(data?.usage?.total_tokens))
+              record(data.usage.total_tokens);
+            if (typeof text === "string" && text) show(text);
             else fail("Invalid response from gateway.");
           } catch (e) {
             fail(
@@ -262,6 +525,24 @@ export function Trial() {
           }
         }}
       >
+        <label>
+          {t("API endpoint")}
+          <select
+            disabled={busy}
+            value={responses ? "responses" : "chat"}
+            onChange={(e) => {
+              choose(e.target.value === "responses");
+              show("");
+              fail(undefined);
+              record(undefined);
+            }}
+          >
+            <option value="chat">
+              Chat Completions · /v1/chat/completions
+            </option>
+            <option value="responses">Responses · /v1/responses</option>
+          </select>
+        </label>
         <label>
           {t("Project key")}
           <input autoComplete="off" required name="key" type="password" />
@@ -290,6 +571,9 @@ export function Trial() {
       </ValidatedForm>
       {error && <p role="alert">{t(error)}</p>}
       <output>{reply}</output>
+      {tokens !== undefined && (
+        <p>{t("Total tokens: {count}", { count: tokens })}</p>
+      )}
     </section>
   );
 }

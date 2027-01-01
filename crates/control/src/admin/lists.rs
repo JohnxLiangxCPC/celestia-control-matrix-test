@@ -37,6 +37,19 @@ impl Session<'_> {
                     json!({"actor":self.actor.to_string(),"role":format!("{:?}",self.role),"permissions":allowed,"name":project}),
                 );
             }
+            ["inventory"] => {
+                self.require(Publish)?;
+                let inventory = &self.state.registry.inventory;
+                let adapters: std::collections::BTreeSet<_> = inventory
+                    .nodes
+                    .values()
+                    .flat_map(|node| node.adapters.iter())
+                    .collect();
+                return Ok(
+                    json!({"data":inventory.rates.iter().map(|(provider,model,rate_id)|json!({"provider":provider,"model":model,"rate_id":rate_id})).collect::<Vec<_>>(),
+                    "nodes":inventory.nodes.keys().collect::<Vec<_>>(),"adapters":adapters,"references":inventory.secrets}),
+                );
+            }
             ["current"] => {
                 self.require(Drafts)?;
                 let row: Option<(i64,String)> = sqlx::query_as("SELECT revision,(envelope->'revision'->'payload')::text FROM celestia.revisions ORDER BY revision DESC LIMIT 1")
@@ -58,14 +71,64 @@ impl Session<'_> {
                     WHERE a.window_id=b.window_id ORDER BY threshold) AS crossed
                  FROM celestia.budget_windows b WHERE rank=1 AND starts_at<to_timestamp($2) AND ends_at>to_timestamp($1)"
             }
+            ["teams"] => {
+                self.require(Members)?;
+                "SELECT t.team_id AS id,t.name,p.members,p.version FROM celestia.teams t JOIN celestia.team_projects p USING(org_id,team_id)"
+            }
             ["members"] => {
                 self.require(Members)?;
                 "SELECT u.user_id AS id,u.subject,m.is_owner,r.role,r.version FROM celestia.users u JOIN celestia.memberships m USING(org_id,user_id) LEFT JOIN celestia.role_bindings r USING(org_id,user_id)"
             }
+            ["projects"] if self.role == Role::Owner => {
+                "SELECT project_id AS id,name,version FROM celestia.owner_projects($3)"
+            }
             ["projects"] => "SELECT project_id AS id,name,version FROM celestia.projects",
-            ["keys"] => {
-                self.require(Keys)?;
-                "SELECT key_id AS id,principal,prefix,expires_at,revoked_at,version,statement_timestamp() AS server_time FROM celestia.api_keys"
+            ["my-models"] => {
+                self.require(Use)?;
+                let envelope: Option<String> = sqlx::query_scalar(
+                    "SELECT envelope::text FROM celestia.revisions ORDER BY revision DESC LIMIT 1",
+                )
+                .fetch_optional(&mut *tx)
+                .await?;
+                let mut aliases = Vec::new();
+                if let Some(raw) = envelope {
+                    let revision: gateway_contracts::registry::Envelope =
+                        serde_json::from_str(&raw).map_err(|_| INVALID)?;
+                    let draft = revision.revision.payload;
+                    if revision.revision.expires_at > now as u64
+                        && let Some(policy) = draft
+                            .policies
+                            .iter()
+                            .find(|p| p.principal == self.actor.to_string())
+                    {
+                        for alias in draft.routes.keys() {
+                            let permission = format!("model:{alias}");
+                            if policy.allow.contains(&permission)
+                                && !policy.deny.contains(&permission)
+                            {
+                                aliases.push(alias.clone())
+                            }
+                        }
+                    }
+                }
+                return Ok(json!({"data":aliases}));
+            }
+            ["keys" | "my-keys"] => {
+                if path == ["my-keys"] {
+                    self.require(Use)?;
+                    by_id = Some("own")
+                } else {
+                    self.require(Keys)?;
+                }
+                "SELECT k.key_id AS id,k.principal,k.prefix,k.expires_at,k.revoked_at,k.version,statement_timestamp() AS server_time,
+                    k.permissions,k.paused,k.rotated,k.rpm,k.tpm,k.team_id,w.ceiling::text AS budget,w.currency,
+                    (w.ceiling-w.held-w.spent)::text AS remaining,
+                    (SELECT count(*) FROM celestia.reservations r WHERE r.key_id=k.key_id) AS attempts,
+                    coalesce((SELECT jsonb_object_agg(currency,total) FROM
+                     (SELECT l.currency,sum(l.amount)::text AS total FROM celestia.reservations r
+                      JOIN celestia.ledger_entries l USING(org_id,project_id,reservation_id)
+                      WHERE r.key_id=k.key_id GROUP BY l.currency) cost),'{}') AS charges
+                 FROM celestia.api_keys k LEFT JOIN celestia.budget_windows w ON w.window_id=k.budget_window WHERE ($4 IS NULL OR k.principal=$3)"
             }
             ["usage"] => {
                 self.require(Audit)?;

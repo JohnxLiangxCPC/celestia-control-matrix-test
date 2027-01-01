@@ -56,6 +56,7 @@ struct Config {
     jwks_url: String,
     ca_file: PathBuf,
     session_seconds: u64,
+    upstream_config: Option<PathBuf>,
     #[serde(default)]
     nodes: Vec<Target>,
     #[serde(default)]
@@ -425,6 +426,13 @@ pub fn router(pool: PgPool, settings: &[u8]) -> Result<Router, &'static str> {
             Algorithm::HS256,
         ),
     }));
+    let admin = if let Some(path) = c.upstream_config {
+        admin.layer(axum::Extension(crate::upstream::managed::access(
+            &path, tenant,
+        )?))
+    } else {
+        admin
+    };
     let shared = Arc::new(Login {
         origin: c.origin,
         issuer: c.issuer,

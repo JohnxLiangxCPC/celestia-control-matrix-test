@@ -519,9 +519,14 @@ async fn infer<C: Clock + Send + Sync + 'static>(
             estimate,
         };
         let id = ledger
-            .reserve(&hold, (service.keys.clock.now_ms() / 1000) as i64)
+            .reserve_model(
+                &hold,
+                (service.keys.clock.now_ms() / 1000) as i64,
+                i64::from(input) + i64::from(output),
+            )
             .await
             .map_err(|e| match e {
+                Error::RateLimited => ApiError(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
                 Error::Exhausted => ApiError(StatusCode::TOO_MANY_REQUESTS, "budget_exceeded"),
                 _ => UNAVAILABLE,
             })?;

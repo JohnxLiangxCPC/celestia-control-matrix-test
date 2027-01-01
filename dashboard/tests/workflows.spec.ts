@@ -3,7 +3,16 @@ import { zhTW } from "../src/messages";
 const id = "aaaaaaaa-0000-0000-0000-000000000000";
 const secret = "one-time-synthetic-marker";
 const roles = {
-  Owner: ["Budgets", "Keys", "Publish", "OwnTasks", "Use", "Drafts", "Audit"],
+  Owner: [
+    "Members",
+    "Budgets",
+    "Keys",
+    "Publish",
+    "OwnTasks",
+    "Use",
+    "Drafts",
+    "Audit",
+  ],
   Developer: ["Use", "OwnTasks"],
   Auditor: ["Audit"],
 };
@@ -630,11 +639,18 @@ test("changing language preserves draft edits and translates every route without
     "追蹤紀錄",
     "預算與用量",
     "對帳",
+    "供應商管理",
     "模型管理",
     "MCP 工具",
     "代理程式與任務",
     "測試請求",
+    "使用者管理",
+    "團隊管理",
+    "專案管理",
     "身分與金鑰",
+    "我的金鑰",
+    "可用模型",
+    "API 使用指南",
     "版本管理",
     "稽核紀錄",
   ];
@@ -775,4 +791,231 @@ test("Traditional Chinese retains all message parameters", () => {
     expect(chinese.trim(), english).not.toEqual("");
     expect(fields(chinese), english).toEqual(fields(english));
   }
+});
+
+test("T25A manage project roles with confirmation and version checks", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  const roles: string[] = [];
+  await page.route("**/members**", (route) => {
+    const r = route.request();
+    if (r.method() === "GET")
+      return route.fulfill({
+        json: {
+          data: [
+            {
+              id,
+              subject: "member",
+              role: "developer",
+              version: 3,
+              is_owner: false,
+            },
+          ],
+          next_cursor: null,
+        },
+      });
+    if (r.method() === "PATCH") expect(r.headers()["if-match"]).toBe('"3"');
+    roles.push(r.postDataJSON().role);
+    return route.fulfill({ json: { id, version: 4 } });
+  });
+  await page.getByRole("link", { name: "Users" }).click();
+  await page.getByLabel("Identity subject").fill("colleague");
+  await confirm(page, "Add user");
+  await expect(page.getByLabel("Identity subject")).toHaveValue("");
+  await page
+    .locator("tbody")
+    .getByLabel("Project role")
+    .selectOption("auditor");
+  await confirm(page, "Change role");
+  await expect.poll(() => roles.slice()).toEqual(["developer", "auditor"]);
+});
+test("T25D credential is write only and changes require a fresh check", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  const calls: string[] = [];
+  await page.route("**/provider-access", (r) => {
+    const req = r.request();
+    if (req.method() === "GET")
+      return r.fulfill({
+        json: {
+          data: [
+            {
+              provider: "studio",
+              adapter: "openai_compatible",
+              slot: 0,
+              origin: "https://example.invalid",
+              model: "test",
+              timeout: 14,
+              version: 3,
+              configured: false,
+              enabled: false,
+            },
+          ],
+        },
+      });
+    const v = req.postDataJSON();
+    expect(req.headers()["if-match"]).toBe('"3"');
+    expect(v.credential).toBe(secret);
+    calls.push(v.operation);
+    return r.fulfill({ json: { ok: true } });
+  });
+  await page.getByRole("link", { name: "Providers" }).click();
+  const field = page.getByLabel("Upstream API key");
+  await expect(field).toHaveAttribute("type", "password");
+  await field.fill(secret);
+  await page.getByLabel("Enabled").check();
+  await expect(
+    page.getByRole("button", { name: "Save connection" }),
+  ).toHaveCount(0);
+  await page.getByRole("button", { name: "Test connection" }).click();
+  await expect(page.getByText("Connection verified")).toBeVisible();
+  await confirm(page, "Save connection");
+  await expect(field).toHaveValue("");
+  expect(calls).toEqual(["test", "save"]);
+  await expect(page.locator("body")).not.toContainText(secret);
+});
+test("T25E route and grant remain local until validated and confirmed", async ({
+  page,
+}) => {
+  const writes = await login(page, "Owner");
+  await page.route("**/inventory", (r) =>
+    r.fulfill({
+      json: {
+        nodes: ["east"],
+        data: [{ provider: "studio", model: "tiny", rate_id: "r1" }],
+        adapters: ["openai_compatible"],
+        references: ["vault://studio"],
+      },
+    }),
+  );
+  await page.route("**/members**", (r) =>
+    r.fulfill({
+      json: {
+        data: [{ id, role: "developer", subject: "dev" }],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.getByRole("link", { name: "Model Management" }).click();
+  await page.getByLabel("Model alias").fill("tiny");
+  await page.getByLabel("dev", { exact: true }).check();
+  await page.getByRole("button", { name: "Stage route and grants" }).click();
+  const draft = JSON.parse(await page.getByLabel("Draft JSON").inputValue());
+  expect(draft.policies).toEqual([
+    { principal: id, allow: ["model:tiny"], deny: [] },
+  ]);
+  expect(draft.routes.tiny[0].rate_id).toBe("r1");
+  expect(writes).toEqual([]);
+  await page.getByText("Validate draft").click();
+  await confirm(page, "Publish");
+  await expect.poll(() => writes.slice()).toEqual(["validate", "publish"]);
+});
+test("T25F submits exact decimal limits and team membership", async ({
+  page,
+}) => {
+  await login(page, "Owner");
+  await page.route("**/members**", (r) =>
+    r.fulfill({
+      json: {
+        data: [{ id, subject: "demo", role: "developer" }],
+        next_cursor: null,
+      },
+    }),
+  );
+  await page.route("**/teams**", (r) =>
+    r.fulfill({
+      json: { data: [{ id, name: "Ops", members: [id] }], next_cursor: null },
+    }),
+  );
+  await page.getByRole("link", { name: "Identity & keys" }).click();
+  await page.getByLabel("Restrict to team").selectOption(id);
+  await page.getByLabel("Key owner").selectOption(id);
+  await page.getByLabel("Key budget").fill("1.000000000001");
+  await page.getByLabel("Requests per minute").fill("2");
+  await page.getByLabel("Tokens per minute").fill("2000");
+  const post = page.waitForRequest(
+    (r) => r.method() === "POST" && r.url().endsWith("/keys"),
+  );
+  await confirm(page, "Issue key");
+  expect((await post).postDataJSON().limits).toEqual({
+    budget: "1.000000000001",
+    currency: "USD",
+    rpm: 2,
+    tpm: 2000,
+    team_id: id,
+  });
+});
+test("T25G developer sees personal grants and safe examples only", async ({
+  page,
+}) => {
+  await login(page, "Developer");
+  await page.route("**/my-models", (r) =>
+    r.fulfill({ json: { data: ["team-small"] } }),
+  );
+  await page.getByRole("link", { name: "My keys" }).click();
+  await expect(
+    page.getByText("Ask a project owner to issue your first key."),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Issue key" })).toHaveCount(0);
+  await page.getByRole("link", { name: "Available models" }).click();
+  await expect(page.getByText("team-small")).toBeVisible();
+  await page.locator("main").getByRole("link", { name: "API guide" }).click();
+  for (const lang of ["Python", "Node.js", "curl", "Agents SDK"]) {
+    await page.getByLabel("Example language").selectOption(lang);
+    const code = page.locator("pre");
+    await expect(code).toContainText("CELESTIA_API_KEY");
+    await expect(code).toContainText("team-small");
+    await expect(code).not.toContainText("test-identity");
+    await expect(code).toContainText("/v1");
+  }
+  await expect(page.locator("pre")).toContainText("OpenAIResponsesModel");
+});
+test("T25H Responses trial omits cookies, disables storage and displays output blocks", async ({
+  page,
+}) => {
+  await login(page, "Developer");
+  await page.getByRole("link", { name: "Trial request" }).click();
+  await page.getByLabel("API endpoint").selectOption("responses");
+  await page
+    .context()
+    .addCookies([{ name: "session", value: "not-for-data", url: page.url() }]);
+  let sent = 0;
+  await page.route("**/v1/responses", (r) => {
+    sent++;
+    const req = r.request();
+    expect(req.headers().authorization).toBe("Bearer test-project");
+    expect(req.headers().cookie).toBeUndefined();
+    expect(req.postDataJSON()).toEqual({
+      model: "review",
+      store: false,
+      max_output_tokens: 64,
+      input: "Hi",
+    });
+    return r.fulfill({
+      json: {
+        status: "completed",
+        usage: { total_tokens: 9 },
+        output: [
+          { type: "reasoning" },
+          {
+            type: "message",
+            role: "assistant",
+            content: [
+              { type: "output_text", text: "Hi, " },
+              { type: "output_text", text: "there!" },
+            ],
+          },
+        ],
+      },
+    });
+  });
+  await page.getByLabel("Project key", { exact: true }).fill("test-project");
+  await page.getByLabel("Message").fill("Hi");
+  await page.getByRole("button", { name: "Send request" }).click();
+  await expect(page.getByText("Hi, there!")).toBeVisible();
+  await switchLanguage(page, "zh-TW");
+  await expect(page.getByText("權杖總數：9")).toBeVisible();
+  expect(sent).toBe(1);
 });

@@ -62,6 +62,9 @@ sql < migrations/0012_mcp_approval.sql
 sql < migrations/0013_budget_warnings.sql
 sql < migrations/0014_webhooks.sql
 sql < migrations/0015_hosted_tools.sql
+sql < migrations/0016_project_directory.sql
+sql < migrations/0017_teams.sql
+sql < migrations/0018_key_controls.sql
 sql < tests/db/budgets.sql
 addr=$(docker port "$container" 5432/tcp)
 export CELESTIA_TEST_URL="postgres://celestia_app:$password@$addr/postgres"

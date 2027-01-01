@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config,
-    identity::keys::{Failure, Issue, KeyService},
+    identity::keys::{Authority, Failure, Issue, KeyService},
 };
 use Permission::*;
 use gateway_runtime::ports::Clock;
@@ -51,6 +51,30 @@ impl Session<'_> {
         }
         let confirmed = input["confirm"] == true;
         let post = method == Method::POST;
+        if post && parts == ["provider-access"] {
+            self.require(Members)?;
+            let axum::Extension(access) = self.providers.as_ref().ok_or(MISSING)?;
+            let revision = version(headers)?;
+            if !confirmed
+                || !matches!(input["operation"].as_str(), Some("test" | "save"))
+                || input["credential"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty() && reason.contains(v))
+            {
+                return Err(INVALID);
+            }
+            let mut tx = scope.begin(&registry.pool).await?;
+            sqlx::query("INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource,reason,changes)
+                VALUES($1,$2,$3,$4,$2,$5,jsonb_build_object('slot',$6::int,'version',$7::bigint))")
+                .bind(scope.org).bind(scope.project).bind(self.actor)
+                .bind(if input["operation"]=="test" {"provider.test_requested"}else{"provider.save_requested"})
+                .bind(reason).bind(input["slot"].as_i64().and_then(|v|i32::try_from(v).ok()).ok_or(INVALID)?).bind(revision)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            return (access.0)(Some((input.clone(), revision)))
+                .await
+                .map_err(Error);
+        }
         if post && let ["deliveries", id, "replay"] = parts {
             self.require(Publish)?;
             if !confirmed {
@@ -107,7 +131,13 @@ impl Session<'_> {
         let actor = self.actor;
         let now = jsonwebtoken::get_current_timestamp();
         if parts.first() == Some(&"keys") && post {
-            self.require(Keys)?;
+            let personal =
+                self.role == Role::Developer && matches!(parts, ["keys", _, "rotate" | "revoke"]);
+            if personal {
+                self.require(Use)?
+            } else {
+                self.require(Keys)?
+            }
             if !confirmed {
                 return Err(INVALID);
             }
@@ -118,25 +148,44 @@ impl Session<'_> {
             let rotate = match parts {
                 ["keys"] => None,
                 ["keys", id, "rotate"] => {
-                    if version(headers)? != 1 {
-                        return Err(STALE);
-                    }
+                    version(headers)?;
                     let grace = input["grace_ms"]
                         .as_u64()
                         .filter(|g| *g <= 86400000)
                         .ok_or(INVALID)?;
                     Some((uuid(id)?, grace as u32))
                 }
+                ["keys", id, "pause"] => {
+                    let paused = input["paused"].as_bool().ok_or(INVALID)?;
+                    let id = uuid(id)?;
+                    let mut tx = scope.begin(&registry.pool).await?;
+                    let updated:i64=sqlx::query_scalar("UPDATE celestia.api_keys SET paused=$1,version=version+1
+                        WHERE key_id=$2 AND version=$3 AND revoked_at IS NULL AND NOT rotated AND expires_at>now()
+                        AND ($4 OR principal=$5) RETURNING version")
+                        .bind(paused).bind(id).bind(version(headers)?).bind(self.role==Role::Owner).bind(actor).fetch_optional(&mut *tx).await?.ok_or(STALE)?;
+                    sqlx::query("INSERT INTO celestia.audit_events(org_id,project_id,actor,action,resource,reason)
+                         VALUES($1,$2,$3,$4,$5,$6)")
+                        .bind(scope.org).bind(scope.project).bind(actor).bind(if paused{"key.pause"}else{"key.resume"}).bind(id).bind(reason).execute(&mut *tx).await?;
+                    tx.commit().await?;
+                    return Ok(json!({"version":updated}));
+                }
                 ["keys", id, "revoke"] => {
-                    keys.revoke_audited(scope, actor, uuid(id)?, Some(version(headers)?), reason)
-                        .await
-                        .map_err(|e| {
-                            if e == Failure::NotFound {
-                                STALE
-                            } else {
-                                e.into()
-                            }
-                        })?;
+                    keys.revoke_audited(
+                        scope,
+                        actor,
+                        uuid(id)?,
+                        Some(version(headers)?),
+                        reason,
+                        personal,
+                    )
+                    .await
+                    .map_err(|e| {
+                        if e == Failure::NotFound {
+                            STALE
+                        } else {
+                            e.into()
+                        }
+                    })?;
                     return Ok(json!({"revoked":true}));
                 }
                 _ => return Err(MISSING),
@@ -180,7 +229,30 @@ impl Session<'_> {
                     .to_owned(),
                 rotate,
             };
-            let issued = keys.issue_audited(scope, actor, request, reason).await?;
+            let limits = input
+                .get("limits")
+                .map(|v| serde_json::from_value(v.clone()).map_err(|_| INVALID))
+                .transpose()?
+                .unwrap_or_default();
+            let expected = if rotate.is_some() {
+                version(headers)?
+            } else {
+                1
+            };
+            let issued = keys
+                .issue_audited(
+                    scope,
+                    actor,
+                    request,
+                    reason,
+                    limits,
+                    if personal {
+                        Authority::Personal(expected)
+                    } else {
+                        Authority::Administrator(expected)
+                    },
+                )
+                .await?;
             return Ok(
                 json!({"id":issued.id.to_string(),"key":issued.plaintext,"status":"issued"}),
             );
@@ -234,7 +306,46 @@ impl Session<'_> {
         }
         let mut tx = scope.begin(&registry.pool).await?;
         let (id, action, version_no) = match parts {
+            ["teams", ..] => {
+                self.require(Members)?;
+                if !confirmed {
+                    return Err(INVALID);
+                }
+                let members: Vec<Uuid> =
+                    serde_json::from_value(input["members"].clone()).map_err(|_| INVALID)?;
+                let count:i64=sqlx::query_scalar("SELECT count(*) FROM celestia.memberships m WHERE m.user_id=ANY($1) AND (m.is_owner OR EXISTS(SELECT FROM celestia.role_bindings r WHERE r.user_id=m.user_id))")
+                  .bind(&members).fetch_one(&mut *tx).await?;
+                if count != members.len() as i64 || count > 500 {
+                    return Err(INVALID);
+                }
+                match parts {
+                    ["teams"] if post => {
+                        let id = Uuid::new_v4();
+                        sqlx::query(
+                            "INSERT INTO celestia.teams(org_id,team_id,name) VALUES ($1,$2,$3)",
+                        )
+                        .bind(scope.org)
+                        .bind(id)
+                        .bind(string(input, "name")?)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query("INSERT INTO celestia.team_projects(org_id,project_id,team_id,members) VALUES ($1,$2,$3,$4)")
+                    .bind(scope.org).bind(scope.project).bind(id).bind(&members).execute(&mut *tx).await?;
+                        (id, "team.create".into(), 1)
+                    }
+                    ["teams", id] if !post => {
+                        let id = uuid(id)?;
+                        let next=sqlx::query_scalar("UPDATE celestia.team_projects SET members=$1, version=version+1 WHERE team_id=$2 AND version=$3 RETURNING version")
+                    .bind(&members).bind(id).bind(version(headers)?).fetch_optional(&mut *tx).await?.ok_or(STALE)?;
+                        (id, "team.members".into(), next)
+                    }
+                    _ => return Err(MISSING),
+                }
+            }
             ["projects"] if post => {
+                if !confirmed {
+                    return Err(INVALID);
+                }
                 self.require(Members)?;
                 let id = Uuid::new_v4();
                 sqlx::query("SELECT set_config('celestia.project_id',$1,true)")

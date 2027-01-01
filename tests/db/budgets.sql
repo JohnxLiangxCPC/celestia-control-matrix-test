@@ -30,3 +30,10 @@ INSERT INTO price_versions
 INSERT INTO hosted_tool_prices(org_id,project_id,rate_id,kind,unit_price)
  SELECT org_id,project_id,'text-v2',kind,0.0002 FROM projects
  CROSS JOIN (VALUES ('web_search'),('file_search'),('code_interpreter')) AS m(kind);
+
+-- Separate minute and budget fixtures for issued keys using the wall clock.
+INSERT INTO price_versions
+ SELECT org_id,project_id,'limited-v1','local','limited','XTS',now()-interval '1 hour',now()+interval '1 day',1,1,1 FROM projects;
+INSERT INTO budget_windows(org_id,project_id,rank,subject_id,starts_at,ends_at,currency,ceiling)
+ SELECT org_id,CASE WHEN level=1 THEN project_id END,level,org_id,now()-interval '1 hour',now()+interval '1 day','XTS',5
+ FROM projects CROSS JOIN generate_series(0,1) level;

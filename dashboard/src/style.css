@@ -480,3 +480,88 @@ code {
     display: none;
   }
 }
+
+.controls {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.controls label {
+  margin: 0;
+  min-width: 0;
+}
+.controls select {
+  display: block;
+  margin-top: 6px;
+  max-width: 100%;
+}
+.controls input,
+.controls select {
+  min-height: 43px;
+}
+.controls button {
+  min-height: 43px;
+}
+td .controls {
+  flex-wrap: nowrap;
+}
+td .controls select {
+  min-width: 150px;
+}
+@media (min-width: 851px) {
+  aside {
+    position: sticky;
+    top: 0;
+    height: 100dvh;
+  }
+  nav {
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+}
+@media (max-width: 550px) {
+  section > .controls > label,
+  section > .controls > label select {
+    width: 100%;
+  }
+}
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 16px 0;
+  padding: 12px;
+  max-height: 240px;
+  overflow: auto;
+  min-width: 0;
+}
+.choices legend {
+  font-weight: 600;
+  font-size: 14px;
+}
+.choices label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  margin: 0;
+  background: #f6f8fc;
+  border-radius: 7px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.choices label:has(:checked) {
+  color: var(--accent);
+  background: #efeeff;
+}
+.choices input {
+  margin: 0;
+  padding: 0;
+  min-height: 0;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+}

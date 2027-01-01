@@ -175,9 +175,13 @@ export function App() {
               <div key={key}>
                 {key === "overview" ? (
                   <small>{t("Monitor")}</small>
-                ) : key === "models" ? (
+                ) : key === "providers" ? (
                   <small>{t("Gateway")}</small>
-                ) : key === "access" ? (
+                ) : key === "users" ? (
+                  <small>{t("Access management")}</small>
+                ) : key === "personal" ? (
+                  <small>{t("Developer center")}</small>
+                ) : key === "revisions" ? (
                   <small>{t("Administration")}</small>
                 ) : null}
                 <a
@@ -209,7 +213,16 @@ export function App() {
         <article>
           <div className="row">
             <h1>{name}</h1>
-            {page !== "reconciliation" && (
+            {![
+              "reconciliation",
+              "users",
+              "teams",
+              "projects",
+              "providers",
+              "guide",
+              "personal",
+              "catalog",
+            ].includes(page ?? "") && (
               <select
                 aria-label={t("Time range")}
                 value={days}

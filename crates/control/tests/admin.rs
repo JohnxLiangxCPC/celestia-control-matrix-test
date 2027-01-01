@@ -109,7 +109,10 @@ impl Client {
             .method(verb)
             .uri(format!("/admin/v1/orgs/{A}/{suffix}"))
             .header("authorization", format!("Bearer {token}"))
-            .header("idempotency-key", "admin-test");
+            .header(
+                "idempotency-key",
+                input["test_id"].as_str().unwrap_or("admin-test"),
+            );
         if let Some(version) = version {
             builder = builder.header("if-match", format!("\"{version}\""));
         }
@@ -610,4 +613,188 @@ async fn webhook_replay() {
             .iter()
             .any(|v| v["event_id"] == json!(event) && v["state"] == "queued")
     );
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn owner_project_directory() {
+    let mut client = Client::new().await;
+    let body = json!({"name":"directory-test","reason":"test"});
+    client.call("POST", "org/projects", body, None, 422).await;
+    let created = client
+        .call(
+            "POST",
+            "org/projects",
+            json!({"name":"directory-test","reason":"test","confirm":true}),
+            None,
+            200,
+        )
+        .await;
+    let rows = client
+        .call("GET", "org/projects", Value::Null, None, 200)
+        .await;
+    assert!(
+        rows["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == created["id"])
+    );
+    client
+        .call(
+            "POST",
+            "org/members",
+            json!({"confirm":true,"subject":"directory-reader","role":"developer","reason":"test"}),
+            None,
+            200,
+        )
+        .await;
+    client.principal = "directory-reader";
+    let rows = client
+        .call("GET", "org/projects", Value::Null, None, 200)
+        .await;
+    assert_eq!(rows["data"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["data"][0]["id"], A);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn project_team_members() {
+    let mut c = Client::new().await;
+    let mut body =
+        json!({"name":"platform","reason":"test","confirm":true,"members":[Uuid::new_v4()]});
+    c.call("POST", "teams", body.clone(), None, 422).await;
+    body["members"] = json!([A]);
+    let created = c.call("POST", "teams", body.clone(), None, 200).await;
+    let path = format!("teams/{}", created["id"].as_str().unwrap());
+    let list = c.call("GET", "teams", Value::Null, None, 200).await;
+    assert_eq!(list["data"][0]["members"], json!([A]));
+    body["members"] = json!([]);
+    c.call("PATCH", &path, body.clone(), Some(1), 200).await;
+    c.call("PATCH", &path, body.clone(), Some(1), 412).await;
+    c.call(
+        "POST",
+        "org/members",
+        json!({"confirm":true,"subject":"team-reader","role":"developer","reason":"test"}),
+        None,
+        200,
+    )
+    .await;
+    c.principal = "team-reader";
+    c.call("GET", "teams", Value::Null, None, 403).await;
+    c.call("PATCH", &path, body, Some(2), 403).await;
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn virtual_key_limits_survive_rotation() {
+    use gateway_control::quota::{Error, Ledger, reserve::Hold};
+    let client = Client::new().await;
+    let (pool, tenant) = setup().await;
+    let ledger = Ledger { pool, tenant };
+    let now = jsonwebtoken::get_current_timestamp() as i64;
+    let mut body = json!({"test_id":"key-controls","principal":A,"permissions":["model:review"],"expires_ms":(now+600)*1000,
+        "limits":{"budget":"0.5","currency":"XTS","rpm":1,"tpm":20},"reason":"limits","confirm":true});
+    let first = client.call("POST", "keys", body.clone(), None, 200).await;
+    let key = first["id"].as_str().unwrap();
+    let path = format!("keys/{key}/pause");
+    let pause = json!({"reason":"test","confirm":true,"paused":true});
+    client
+        .call("POST", &path, pause.clone(), Some(1), 200)
+        .await;
+    client.call("POST", &path, pause, Some(1), 412).await;
+    let hold = |k: &str| Hold {
+        request: Uuid::new_v4(),
+        attempt: Uuid::new_v4(),
+        key: Some(k.parse().unwrap()),
+        task: None,
+        rate: "limited-v1".into(),
+        estimate: "0.3".parse().unwrap(),
+    };
+    assert!(matches!(
+        ledger.reserve_model(&hold(key), now, 20).await,
+        Err(Error::Exhausted)
+    ));
+    client
+        .call(
+            "POST",
+            &path,
+            json!({"reason":"test","confirm":true,"paused":false}),
+            Some(2),
+            200,
+        )
+        .await;
+    assert!(matches!(
+        ledger.reserve_model(&hold(key), now, 21).await,
+        Err(Error::RateLimited)
+    ));
+    let reservation = ledger.reserve_model(&hold(key), now, 20).await.unwrap();
+    body.as_object_mut().unwrap().remove("limits");
+    body["grace_ms"] = json!(0);
+    let second = client
+        .call("POST", &format!("keys/{key}/rotate"), body, Some(3), 200)
+        .await;
+    let new_key = second["id"].as_str().unwrap();
+    assert!(matches!(
+        ledger.reserve_model(&hold(new_key), now, 1).await,
+        Err(Error::RateLimited)
+    ));
+    assert!(matches!(
+        ledger.reserve_model(&hold(new_key), now + 60, 1).await,
+        Err(Error::Exhausted)
+    ));
+    ledger.release(reservation).await.unwrap();
+    let id = ledger
+        .reserve_model(&hold(new_key), now + 60, 1)
+        .await
+        .unwrap();
+    ledger.release(id).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn personal_replacement_cannot_expand_access() {
+    let mut c = Client::new().await;
+    let member = c
+        .call(
+            "POST",
+            "org/members",
+            json!({"confirm":true,"subject":"personal-reader","role":"developer","reason":"test"}),
+            None,
+            200,
+        )
+        .await;
+    let mut request = json!({"test_id":"personal","principal":member["id"],"permissions":["model:review"],"expires_ms":(jsonwebtoken::get_current_timestamp()+600)*1000,"confirm":true,"reason":"testing"});
+    let key = c.call("POST", "keys", request.clone(), None, 200).await;
+    let id = key["id"].as_str().unwrap();
+    c.principal = "personal-reader";
+    c.call("GET", "keys", Value::Null, None, 403).await;
+    c.call("POST", "keys", request.clone(), None, 403).await;
+    c.call("GET", "inventory", Value::Null, None, 403).await;
+    c.call("GET", "provider-access", Value::Null, None, 403)
+        .await;
+    let list = c.call("GET", "my-keys", Value::Null, None, 200).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["id"], id);
+    assert!(!list.to_string().contains(key["key"].as_str().unwrap()));
+    let models = c.call("GET", "my-models", Value::Null, None, 200).await;
+    assert_eq!(models["data"], json!([]));
+    let path = format!("keys/{id}/rotate");
+    request["grace_ms"] = json!(0);
+    let mut bad = request.clone();
+    bad["principal"] = json!(A);
+    c.call("POST", &path, bad, Some(1), 403).await;
+    let mut bad = request.clone();
+    bad["expires_ms"] = json!(request["expires_ms"].as_i64().unwrap() + 60000);
+    c.call("POST", &path, bad, Some(1), 409).await;
+    let new = c.call("POST", &path, request, Some(1), 200).await;
+    assert!(new["key"].is_string());
+    c.call(
+        "POST",
+        &format!("keys/{}/revoke", new["id"].as_str().unwrap()),
+        json!({"reason":"test","confirm":true}),
+        Some(1),
+        200,
+    )
+    .await;
 }

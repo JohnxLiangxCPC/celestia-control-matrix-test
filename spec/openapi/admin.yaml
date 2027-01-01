@@ -99,9 +99,11 @@ paths:
               properties:
                 reason: *id004
                 name: *id004
+                confirm: {type: boolean}
               required:
               - reason
               - name
+              - confirm
   /admin/v1/orgs/{org}/members:
     parameters:
     - name: org
@@ -120,9 +122,15 @@ paths:
                 properties:
                   data:
                     type: array
-                    items: &id010
+                    items:
                       type: object
-                      additionalProperties: true
+                      required: [id, subject, is_owner, role, version]
+                      properties:
+                        id: *id001
+                        subject: *id004
+                        is_owner: {type: boolean}
+                        role: {type: [string, 'null']}
+                        version: {type: [integer, 'null']}
                   next_cursor:
                     type:
                     - integer
@@ -217,6 +225,17 @@ paths:
                         principal: *id001
                         prefix: *id004
                         server_time: {type: string, format: date-time}
+                        paused: *id007
+                        rotated: *id007
+                        permissions: {type: array, items: *id004}
+                        team_id: {type: [string, 'null']}
+                        rpm: {type: [integer, 'null']}
+                        tpm: {type: [integer, 'null']}
+                        budget: {type: [string, 'null']}
+                        remaining: {type: [string, 'null']}
+                        currency: {type: [string, 'null']}
+                        attempts: *id002
+                        charges: {type: object, additionalProperties: *id004}
                         expires_at: *id004
                         revoked_at:
                           type:
@@ -228,6 +247,17 @@ paths:
                       - principal
                       - prefix
                       - server_time
+                      - paused
+                      - rotated
+                      - permissions
+                      - team_id
+                      - rpm
+                      - tpm
+                      - budget
+                      - remaining
+                      - currency
+                      - attempts
+                      - charges
                       - expires_at
                       - revoked_at
                       - version
@@ -276,6 +306,14 @@ paths:
                 reason: *id004
                 principal: *id001
                 expires_ms: *id002
+                limits:
+                  type: object
+                  properties:
+                    team_id: *id001
+                    rpm: *id002
+                    tpm: *id002
+                    budget: *id004
+                    currency: *id004
                 permissions: &id009
                   type: array
                   items: *id004
@@ -410,7 +448,7 @@ paths:
                       properties:
                         id: *id001
                         name: *id004
-                        settings: *id010
+                        settings: &id010 {type: object, additionalProperties: true}
                         enabled: *id007
                         version: *id002
                       required:
@@ -1943,4 +1981,195 @@ paths:
                 required: [event_id]
                 properties:
                   event_id: *id001
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/teams:
+    parameters:
+    - {name: org, in: path, required: true, schema: *id001}
+    - {name: project, in: path, required: true, schema: *id001}
+    get:
+      operationId: listTeams
+      parameters: *id005
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {"type": "object", "required": ["data", "next_cursor"], "properties": {"data": {"type": "array", "items": {"type": "object", "required": ["id", "name", "members", "version"], "properties": {"id": {"type": "string"}, "name": {"type": "string"}, "members": {"type": "array", "items": {"type": "string"}}, "version": {"type": "integer"}}}}, "next_cursor": {"type": ["integer", "null"]}}}
+        default: *id003
+    post:
+      operationId: createTeam
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type": "object", "required": ["name", "members", "reason", "confirm"], "properties": {"name": {"type": "string"}, "members": {"type": "array", "items": {"type": "string"}}, "reason": {"type": "string"}, "confirm": {"type": "boolean"}}}
+      responses:
+        '200': *id006
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/teams/{id}:
+    parameters:
+    - {name: org, in: path, required: true, schema: *id001}
+    - {name: project, in: path, required: true, schema: *id001}
+    - {name: id, in: path, required: true, schema: *id001}
+    patch:
+      operationId: updateTeam
+      parameters:
+      - {name: If-Match, in: header, required: true, schema: *id004}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type": "object", "required": ["members", "reason", "confirm"], "properties": {"members": {"type": "array", "items": {"type": "string"}}, "reason": {"type": "string"}, "confirm": {"type": "boolean"}}}
+      responses:
+        '200': *id006
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/provider-access:
+    parameters:
+    - {name: org, in: path, required: true, schema: *id001}
+    - {name: project, in: path, required: true, schema: *id001}
+    get:
+      operationId: listConnections
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {"type": "object", "required": ["data"], "properties": {"data": {"type": "array", "items": {"type": "object", "required": ["slot", "version", "provider", "origin", "model", "adapter", "enabled", "configured", "timeout"], "properties": {"slot": {"type": "integer"}, "version": {"type": "integer"}, "provider": {"type": "string"}, "origin": {"type": "string"}, "model": {"type": "string"}, "adapter": {"type": "string"}, "enabled": {"type": "boolean"}, "configured": {"type": "boolean"}, "timeout": {"type": "integer"}}}}}}
+        default: *id003
+    post:
+      operationId: configureConnection
+      parameters:
+      - {name: If-Match, in: header, required: true, schema: *id004}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type": "object", "required": ["slot", "origin", "provider", "model", "adapter", "operation", "credential", "enabled", "timeout", "reason", "confirm"], "properties": {"slot": {"type": "integer"}, "origin": {"type": "string"}, "provider": {"type": "string"}, "model": {"type": "string"}, "adapter": {"type": "string"}, "operation": {"type": "string"}, "credential": {"type": "string"}, "enabled": {"type": "boolean"}, "timeout": {"type": "integer"}, "reason": {"type": "string"}, "confirm": {"type": "boolean"}}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/inventory:
+    parameters:
+    - {name: org, in: path, required: true, schema: *id001}
+    - {name: project, in: path, required: true, schema: *id001}
+    get:
+      operationId: getModelInventory
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {"type": "object", "required": ["data", "nodes", "adapters", "references"], "properties": {"data": {"type": "array", "items": {"type": "object", "required": ["provider", "model", "rate_id"], "properties": {"provider": {"type": "string"}, "model": {"type": "string"}, "rate_id": {"type": "string"}}}}, "nodes": {"type": "array", "items": {"type": "string"}}, "adapters": {"type": "array", "items": {"type": "string"}}, "references": {"type": "array", "items": {"type": "string"}}}}
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/keys/{id}/pause:
+    parameters:
+    - {name: org, in: path, required: true, schema: *id001}
+    - {name: project, in: path, required: true, schema: *id001}
+    - {name: id, in: path, required: true, schema: *id001}
+    post:
+      operationId: pauseKey
+      parameters:
+      - {name: If-Match, in: header, required: true, schema: *id004}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {"type": "object", "required": ["reason", "confirm", "paused"], "properties": {"reason": {"type": "string"}, "confirm": {"type": "boolean"}, "paused": {"type": "boolean"}}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {"type": "object", "required": ["version"], "properties": {"version": {"type": "integer"}}}
+        default: *id003
+  /admin/v1/orgs/{org}/projects/{project}/my-keys:
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema: *id001
+    - name: project
+      in: path
+      required: true
+      schema: *id001
+    get:
+      operationId: myKeys
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: *id001
+                        principal: *id001
+                        prefix: *id004
+                        server_time: {type: string, format: date-time}
+                        paused: *id007
+                        rotated: *id007
+                        permissions: {type: array, items: *id004}
+                        team_id: {type: [string, 'null']}
+                        rpm: {type: [integer, 'null']}
+                        tpm: {type: [integer, 'null']}
+                        budget: {type: [string, 'null']}
+                        remaining: {type: [string, 'null']}
+                        currency: {type: [string, 'null']}
+                        attempts: *id002
+                        charges: {type: object, additionalProperties: *id004}
+                        expires_at: *id004
+                        revoked_at:
+                          type:
+                          - string
+                          - 'null'
+                        version: *id002
+                      required:
+                      - id
+                      - principal
+                      - prefix
+                      - server_time
+                      - paused
+                      - rotated
+                      - permissions
+                      - team_id
+                      - rpm
+                      - tpm
+                      - budget
+                      - remaining
+                      - currency
+                      - attempts
+                      - charges
+                      - expires_at
+                      - revoked_at
+                      - version
+                  next_cursor:
+                    type:
+                    - integer
+                    - 'null'
+                required:
+                - data
+                - next_cursor
+        default: *id003
+      parameters: *id005
+  /admin/v1/orgs/{org}/projects/{project}/my-models:
+    parameters:
+    - {name: org, in: path, required: true, schema: *id001}
+    - {name: project, in: path, required: true, schema: *id001}
+    get:
+      operationId: myModels
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: {"type": "object", "required": ["data"], "properties": {"data": {"type": "array", "items": {"type": "string"}}}}
         default: *id003
